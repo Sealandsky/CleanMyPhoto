@@ -1,270 +1,284 @@
 import SwiftUI
-import Photos
 
 // MARK: - Timeline Archive Section View
-/// 「时光归档」模块主视图：
-/// 1. 分区标题行：左侧「时光归档」，右侧「全部年份 ›」；
-/// 2. 年份胶囊横滑栏：高度 32pt，选中深蓝高亮，未选中纯白卡片微描边；
-/// 3. 月份卡片横滑区：112×112pt 方正微卡片，精选封面 + 底部渐变防遮挡 + 月份与张数；
-/// 4. 骨架屏与空状态支持。
+/// 「年度相册」首页主推横幅入口：
+/// 1. 分区标题行：左侧「年度相册」，右侧主题色箭头（整行点击可直达 3D 年度相册书架）；
+/// 2. 极简无描边横幅卡片（圆角 22pt，柔和投影）：
+///    - 极浅蓝到纯白渐变底板；
+///    - 左侧：最多 3 本错落斜靠的迷你 3D 年度相册（含书脊质感、年份字样与几何图形占位拍立得）；
+///    - 右侧：垂直居中的大字号年份跨度标题（如 `2022 – 2026`）与年度相册册数副标题「X 本年度相册」。
 struct TimelineArchiveSectionView: View {
     @ObservedObject var manager: TimelineArchiveManager
     var onMonthSelect: (TimelineMonthItem) -> Void
     var onViewAllYears: (() -> Void)? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // 1. 分区标题栏
+        VStack(alignment: .leading, spacing: 10) {
             sectionHeader
 
-            // 2. 年份胶囊横滑栏
-            if !manager.availableYears.isEmpty {
-                yearsScrollRow
+            if manager.availableYears.isEmpty && !manager.hasLoadedOnce {
+                skeletonBanner
+            } else if manager.availableYears.isEmpty {
+                emptyBanner
+            } else {
+                yearBooksBannerCard
             }
-
-            // 3. 月份卡片横滑区 / 骨架屏 / 空状态
-            contentArea
         }
-        .padding(.top, 16)
+        .padding(.top, 12)
         .padding(.bottom, 8)
         .task {
             if !manager.hasLoadedOnce {
                 await manager.loadTimeline()
+            } else {
+                await manager.refreshIfLibraryChanged()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && manager.hasLoadedOnce {
+                Task { await manager.refreshIfLibraryChanged() }
             }
         }
     }
 
     // MARK: - 1. 分区标题行
     private var sectionHeader: some View {
-        HStack(alignment: .center) {
-            Text(String(localized: "Timeline Archive"))
-                .font(.system(.title3, design: .rounded).weight(.semibold))
-                .foregroundColor(.primary)
-                .accessibilityAddTraits(.isHeader)
+        Button {
+            onViewAllYears?()
+        } label: {
+            HStack(alignment: .center, spacing: 4) {
+                Text(String(localized: "Annual Albums"))
+                    .font(.system(.title3, design: .rounded).weight(.semibold))
+                    .foregroundColor(.primary)
+                    .accessibilityAddTraits(.isHeader)
 
-            Spacer()
+                Spacer()
 
-            if let onViewAllYears {
-                Button {
-                    onViewAllYears()
-                } label: {
-                    HStack(spacing: 2) {
-                        Text(String(localized: "All Years ›"))
-                            .font(.system(size: 15, weight: .regular, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                Image(systemName: "chevron.right")
+                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                    .foregroundColor(.accentColor)
             }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 4)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .padding(.horizontal, 16)
     }
 
-    // MARK: - 2. 年份胶囊横滑栏
-    private var yearsScrollRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(manager.availableYears, id: \.self) { year in
-                    let isSelected = (manager.selectedYear == year)
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        Task {
-                            await manager.selectYear(year)
-                        }
-                    } label: {
-                        Text(yearString(for: year))
-                            .font(.system(size: 14, weight: isSelected ? .semibold : .regular, design: .rounded))
-                            .foregroundColor(isSelected ? .white : .secondary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(isSelected ? Color.accentColor : Color.cardBackground)
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.06), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
+    // MARK: - 2. 年度相册大横幅卡
+    private var yearBooksBannerCard: some View {
+        let activeYears = manager.availableYears
+        let previewYears = Array(activeYears.prefix(3))
+        let bookCount = activeYears.count
+        let yearSpanTitle: String = {
+            guard let maxYear = activeYears.max(), let minYear = activeYears.min() else {
+                return String(localized: "Annual Albums")
+            }
+            return minYear == maxYear ? String(maxYear) : "\(minYear) – \(maxYear)"
+        }()
+
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onViewAllYears?()
+        } label: {
+            HStack(alignment: .center, spacing: 14) {
+                // 左侧：错落叠放的 1~3 本迷你 3D 年度相册
+                miniBooksCluster(years: previewYears)
+                    .frame(width: 132, height: 112)
+
+                // 右侧：垂直居中的年份跨度标题 + 年度相册数量
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(yearSpanTitle)
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .foregroundColor(Color(red: 0x07 / 255.0, green: 0x21 / 255.0, blue: 0x42 / 255.0))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+
+                    Text(String(localized: "\(bookCount) Annual Albums"))
+                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                        .foregroundColor(Color(red: 0x56 / 255.0, green: 0x73 / 255.0, blue: 0x9A / 255.0))
+                        .contentTransition(.numericText())
+                        .animation(.snappy(duration: 0.28), value: bookCount)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
+
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity)
+            .frame(height: 136)
+            .background(
+                LinearGradient(
+                    stops: [
+                        Gradient.Stop(color: Color(red: 0.82, green: 0.89, blue: 0.98), location: 0.00),
+                        Gradient.Stop(color: Color.white, location: 1.00),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.07), radius: 14, x: 0, y: 6)
         }
-        .frame(height: 32)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
     }
 
-    private func yearString(for year: Int) -> String {
-        let currentLang = Locale.current.language.languageCode?.identifier ?? ""
-        if currentLang.hasPrefix("zh") {
-            return "\(year)年"
-        }
-        return "\(year)"
-    }
-
-    // MARK: - 3. 内容展示区
+    // MARK: - 左侧错落迷你 3D 年册堆叠
     @ViewBuilder
-    private var contentArea: some View {
-        if manager.isLoading && manager.currentMonths.isEmpty {
-            skeletonRow
-        } else if manager.currentMonths.isEmpty {
-            emptyStateView
-        } else {
-            monthsScrollRow
-        }
-    }
-
-    // MARK: - 月份卡片横滑区
-    private var monthsScrollRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 10) {
-                ForEach(manager.currentMonths) { item in
-                    TimelineMonthCard(item: item)
-                        .onTapGesture {
-                            onMonthSelect(item)
-                        }
-                }
+    private func miniBooksCluster(years: [Int]) -> some View {
+        ZStack {
+            if years.count >= 3 {
+                MiniYearBookPreview(
+                    year: years[2],
+                    palette: manager.yearBookSpinePalette(for: years[2])
+                )
+                .scaleEffect(0.84)
+                .rotationEffect(.degrees(11))
+                .offset(x: 24, y: 4)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
-        }
-    }
 
-    // MARK: - 骨架屏占位
-    private var skeletonRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(0..<4, id: \.self) { _ in
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.cardBackground)
-                        .frame(width: 102, height: 136)
-                        .shimmering(cornerRadius: 12)
-                }
+            if years.count >= 2 {
+                MiniYearBookPreview(
+                    year: years[1],
+                    palette: manager.yearBookSpinePalette(for: years[1])
+                )
+                .scaleEffect(0.90)
+                .rotationEffect(.degrees(-10))
+                .offset(x: -22, y: 2)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
+
+            if let firstYear = years.first {
+                MiniYearBookPreview(
+                    year: firstYear,
+                    palette: manager.yearBookSpinePalette(for: firstYear)
+                )
+                .rotationEffect(.degrees(-1.5))
+                .offset(x: years.count == 1 ? 0 : 1, y: -2)
+            }
         }
     }
 
-    // MARK: - 空状态
-    private var emptyStateView: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "calendar.badge.clock")
-                .font(.system(size: 28, design: .rounded))
+    // MARK: - 骨架屏与空状态
+    private var skeletonBanner: some View {
+        RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .fill(Color.cardBackground)
+            .frame(height: 136)
+            .shimmering(cornerRadius: 22)
+            .padding(.horizontal, 16)
+    }
+
+    private var emptyBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "book.closed")
+                .font(.system(size: 20, design: .rounded))
                 .foregroundColor(.secondary)
-            Text(String(localized: "No photos for this year"))
-                .font(.system(size: 13, weight: .regular, design: .rounded))
+            Text(String(localized: "No photos yet"))
+                .font(.system(size: 14, weight: .medium, design: .rounded))
                 .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 136)
+        .frame(height: 104)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .fill(Color.cardBackground)
         )
         .padding(.horizontal, 16)
     }
 }
 
-// MARK: - Timeline Month Card
-/// 单个 102×136pt (3:4 比例) 月份封面微卡片（与二级页日历网格比例完全一致）
-private struct TimelineMonthCard: View {
-    let item: TimelineMonthItem
+// MARK: - Mini Year Book Preview
+/// 首页入口卡中使用的精简版 3D 年份手账本缩略组件（纯矢量形状占位，零照片读取开销）
+private struct MiniYearBookPreview: View {
+    let year: Int
+    let palette: YearBookSpinePalette
 
-    @State private var coverImage: UIImage?
+    private let bookWidth: CGFloat = 66
+    private let bookHeight: CGFloat = 94
+    private var spineWidth: CGFloat { 7.5 }
 
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            // 1. 封面图
-            Group {
-                if let coverImage {
-                    Image(uiImage: coverImage)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Rectangle()
-                        .fill(Color(.systemGray5))
-                }
-            }
-            .frame(width: 102, height: 136)
-            .clipped()
-
-            // 2. 底部保护渐变：底部 55% 黑色渐变遮罩
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: .black.opacity(0.4), location: 0.35),
-                    .init(color: .black.opacity(0.85), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 60)
-            .allowsHitTesting(false)
-
-            // 3. 底部文字排版（月份加粗 + 照片张数）
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.monthName)
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .foregroundColor(.white)
-                    .shadow(color: .black.opacity(0.4), radius: 2, x: 0, y: 1)
-
-                Text(String(localized: "\(item.photoCount) Photos"))
-                    .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                    .foregroundColor(.white.opacity(0.85))
-                    .shadow(color: .black.opacity(0.4), radius: 2, x: 0, y: 1)
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 7)
-        }
-        .frame(width: 102, height: 136)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+    private var bookShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 2.5,
+            bottomLeadingRadius: 2.5,
+            bottomTrailingRadius: 7,
+            topTrailingRadius: 7,
+            style: .continuous
         )
-        .onAppear {
-            loadCover()
-        }
     }
 
-    private func loadCover() {
-        guard let asset = item.coverAsset, coverImage == nil else { return }
-        let targetSize = CGSize(width: 300, height: 400)
-        let key = "timeline_\(item.id)"
-
-        if let cached = PhotoImageCache.shared.get(for: key, targetSize: targetSize, isHighQuality: false) {
-            self.coverImage = cached
-            return
-        }
-
-#if DEBUG
-        if let preview = PreviewAssetLoader.image(named: asset.localIdentifier) {
-            PhotoImageCache.shared.set(for: key, targetSize: targetSize, isHighQuality: false, image: preview)
-            self.coverImage = preview
-            return
-        }
-#endif
-
-        let options = PHImageRequestOptions()
-        options.deliveryMode = .opportunistic
-        options.isNetworkAccessAllowed = true
-
-        PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: targetSize,
-            contentMode: .aspectFill,
-            options: options
-        ) { img, info in
-            guard let img else { return }
-            let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-            if !isDegraded {
-                PhotoImageCache.shared.set(for: key, targetSize: targetSize, isHighQuality: false, image: img)
+    var body: some View {
+        HStack(spacing: 0) {
+            // 左侧迷你书脊
+            ZStack(alignment: .leading) {
+                palette.spineColor
+                HStack(spacing: 0) {
+                    Rectangle().fill(Color.black.opacity(0.18)).frame(width: 2)
+                    Rectangle().fill(Color.white.opacity(0.24)).frame(width: 0.75)
+                    Spacer()
+                }
             }
-            self.coverImage = img
+            .frame(width: spineWidth)
+
+            // 右侧封面 + 年份 + 形状占位拍立得
+            ZStack {
+                palette.color
+
+                HStack(spacing: 0) {
+                    Rectangle().fill(Color.white.opacity(0.26)).frame(width: 0.6)
+                    Spacer()
+                }
+
+                VStack(spacing: 5) {
+                    Text(String(year))
+                        .font(.system(size: 12, weight: .bold, design: .serif))
+                        .foregroundColor(palette.coverInkColor)
+
+                    // 迷你拍立得形状占位框（风景剪影几何图形）
+                    VStack(spacing: 0) {
+                        ZStack(alignment: .bottom) {
+                            palette.spineColor.opacity(0.22)
+
+                            // 太阳圆点 + 远近山丘形状占位
+                            Circle()
+                                .fill(palette.spineColor.opacity(0.55))
+                                .frame(width: 6, height: 6)
+                                .offset(x: 6, y: -15)
+
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: 28))
+                                path.addLine(to: CGPoint(x: 0, y: 18))
+                                path.addLine(to: CGPoint(x: 10, y: 11))
+                                path.addLine(to: CGPoint(x: 18, y: 19))
+                                path.addLine(to: CGPoint(x: 24, y: 14))
+                                path.addLine(to: CGPoint(x: 28, y: 18))
+                                path.addLine(to: CGPoint(x: 28, y: 28))
+                                path.closeSubpath()
+                            }
+                            .fill(palette.spineColor.opacity(0.65))
+                        }
+                        .frame(width: 28, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 1, style: .continuous))
+                    }
+                    .padding(.top, 2.5)
+                    .padding(.horizontal, 2.5)
+                    .padding(.bottom, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(Color(red: 0.99, green: 0.99, blue: 0.98))
+                            .shadow(color: Color.black.opacity(0.18), radius: 2.5, x: 0.5, y: 1.5)
+                    )
+                    .rotationEffect(.degrees(3))
+                }
+            }
+            .frame(width: bookWidth - spineWidth)
         }
+        .frame(width: bookWidth, height: bookHeight)
+        .clipShape(bookShape)
+        .shadow(color: Color(red: 0.04, green: 0.12, blue: 0.24).opacity(0.22), radius: 7, x: 2, y: 6)
     }
 }

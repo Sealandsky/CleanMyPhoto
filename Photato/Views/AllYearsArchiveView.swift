@@ -18,7 +18,7 @@ struct AllYearsArchiveView: View {
             .padding(.vertical, 12)
         }
         .background(Color.pageBackground)
-        .navigationTitle(String(localized: "Timeline Archive"))
+        .navigationTitle(String(localized: "Annual Albums"))
         .navigationBarTitleDisplayMode(.inline)
         .dynamicSecondaryNavigationBar()
         .toolbar(.hidden, for: .tabBar)

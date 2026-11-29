@@ -52,3 +52,66 @@ struct TimelineYearGroup: Identifiable, Equatable {
         months.reduce(0) { $0 + $1.photoCount }
     }
 }
+
+// MARK: - Daily Cover Item
+/// 月历单日封面数据模型：
+/// 封装某年某月某一日在图库中的精选封面（收藏优先 / 首张兜底）及照片总数。
+struct DailyCoverItem: Identifiable, Hashable {
+    var id: String { "\(year)-\(month)-\(day)" }
+    let year: Int
+    let month: Int
+    let day: Int
+    let startDate: Date
+    let endDate: Date
+    let photoCount: Int
+    let coverAsset: PHAsset?
+
+    var hasPhotos: Bool {
+        photoCount > 0 && coverAsset != nil
+    }
+
+    static func == (lhs: DailyCoverItem, rhs: DailyCoverItem) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.photoCount == rhs.photoCount &&
+        lhs.coverAsset?.localIdentifier == rhs.coverAsset?.localIdentifier
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+}
+
+// MARK: - Year Book Spine Palette
+/// 年份相册书本预设高明度主题配色
+enum YearBookSpinePalette: String, CaseIterable, Codable, Identifiable {
+    case periwinkle
+    case blush
+    case mint
+    case sky
+    case lavender
+    case peach
+    case butter
+    case ivory
+
+    var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = YearBookSpinePalette(rawValue: raw) ?? .periwinkle
+    }
+
+    /// 根据年份自动分配默认配色，确保相邻年份色彩明快且区分明显
+    static func defaultPalette(for year: Int) -> YearBookSpinePalette {
+        let cases = YearBookSpinePalette.allCases
+        let index = abs(year) % cases.count
+        return cases[index]
+    }
+}
+
+// MARK: - Year Book Customization
+/// 单年份相册书本的自定义外观配置（封面照片 + 书本配色）
+struct YearBookCustomization: Codable, Equatable {
+    var spineColorID: String
+    var customCoverAssetID: String?
+}
