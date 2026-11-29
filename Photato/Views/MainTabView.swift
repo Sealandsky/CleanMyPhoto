@@ -218,7 +218,10 @@ struct MainTabView: View {
             }
 
             // 图库真删除监听：触发强制刷新 + 重建快照
-            OnThisDayLibraryObserver.shared.onLibraryChanged = { [weak manager = onThisDayManager] in
+            OnThisDayLibraryObserver.shared.onLibraryChanged = { [weak manager = onThisDayManager, weak archiveManager = timelineArchiveManager] in
+                if let archiveManager {
+                    Task { await archiveManager.loadTimeline(forceRefresh: true) }
+                }
                 guard let manager else { return }
                 await manager.fetchOnThisDay(forceRefresh: true)
                 await OnThisDayWidgetSnapshotWriter.shared.rebuild(
@@ -248,10 +251,15 @@ struct MainTabView: View {
             try? await Task.sleep(nanoseconds: 150_000_000)
             PhotoSimilarityMatcher.shared.prewarm()
 
-            // 2. 预热「过去的今天」与相册列表，确保用户切到相册 Tab 时秒出、零跳变
+            // 2. 预热「过去的今天」与「年度相册」，确保用户切到相册 Tab 时秒出、零跳变
             Task(priority: .userInitiated) {
                 if !onThisDayManager.hasLoadedOnce {
                     await onThisDayManager.fetchOnThisDay()
+                }
+            }
+            Task(priority: .utility) {
+                if !timelineArchiveManager.hasLoadedOnce {
+                    await timelineArchiveManager.loadTimeline()
                 }
             }
 
@@ -497,11 +505,9 @@ struct MainTabView: View {
                         photoManager: photoManager
                     )
                 case .allYearsArchive:
-                    AllYearsArchiveView(
+                    YearBookShelfView(
                         manager: timelineArchiveManager,
-                        onMonthSelect: { item in
-                            albumsPath.append(AlbumsDestination.monthArchive(item))
-                        }
+                        photoManager: photoManager
                     )
                 }
             }
