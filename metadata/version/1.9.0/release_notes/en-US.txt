@@ -1,0 +1,6 @@
+【What's New in 1.9.0】
+- Introducing "Annual Albums": Collect each year of memories into a tactile 3D hardcover book adorned with layered Polaroid-style cover photos, opening into a textured flyleaf and full-year calendar
+- Single-Screen Month Calendar: View an entire month of daily highlights at a glance in a crisp 4-column grid (favorited photos take priority), swipe between months, and tap any day to relive that day's moments
+- Custom Covers & Spine Palettes: Choose any favorite shot from the year for the cover and personalize each book with 8 soft pastel spine palettes, saved automatically on-device
+- Responsive Browsing Ergonomics: Enjoy 120Hz synchronized scrubbing between the 3D bookshelf and bottom year-tick ruler, single-book fast-swipe precision, and left-edge pop navigation
+- Home Entry & Polish: Added an Annual Albums showcase banner with instant persisted album counts, zero-flicker loading, and unified multi-language localization

@@ -1,0 +1,6 @@
+【Novedades de la versión 1.9.0】
+- Nuevos «Álbumes anuales»: Convierte cada año de recuerdos en un libro 3D de tapa dura con fotos estilo Polaroid en la portada, guardas de papel y transición fluida al calendario anual
+- Calendario mensual en una sola pantalla: Explora todos los días del mes de un vistazo en una cuadrícula de 4 columnas (priorizando tus fotos favoritas), desliza entre meses y toca cualquier día para abrir sus fotos
+- Portadas y lomos personalizables: Elige tu foto favorita del año para la portada y combina 8 paletas suaves para el lomo, guardadas automáticamente en tu dispositivo junto al conteo de álbumes
+- Navegación precisa y fluida: Control sincronizado entre la estantería 3D y la regla inferior por años, cambio preciso de un álbum en deslizamientos rápidos y gesto de retroceso desde el borde izquierdo
+- Nuevo acceso y mejoras de rendimiento: Banner minimalista de Álbumes anuales en la pantalla principal, carga inicial sin parpadeos y textos multilingües unificados
