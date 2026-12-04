@@ -15,6 +15,11 @@ enum PHAssetSizeHelper {
         cache.object(forKey: asset.localIdentifier as NSString)?.int64Value
     }
 
+    nonisolated static func setCachedSize(_ size: Int64, forIdentifier identifier: String) {
+        guard size > 0 else { return }
+        cache.setObject(NSNumber(value: size), forKey: identifier as NSString)
+    }
+
     nonisolated static func getAssetSize(_ asset: PHAsset) async -> Int64 {
         if let cached = getCachedSize(for: asset) {
             return cached

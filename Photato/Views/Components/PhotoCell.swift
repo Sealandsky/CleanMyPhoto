@@ -13,6 +13,8 @@ struct PhotoCell: View {
     var cornerRadius: CGFloat = 16
     /// 是否展示角标（视频时长、收藏心标等），默认 true
     var showBadges: Bool = true
+    /// 是否展示右下角媒体类型角标（视频时长、实况、GIF 等），默认 true
+    var showMediaBadge: Bool = true
     /// 可选显式传入缩略图尺寸（如未指定则根据列数自动计算标准物理像素尺寸）
     var thumbnailSize: CGSize? = nil
 
@@ -119,7 +121,7 @@ struct PhotoCell: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
-                if showBadges {
+                if showBadges && showMediaBadge {
                     mediaBadge
                         .opacity(imageLoaded ? 1 : 0)
                         .animation(.easeIn(duration: 0.2), value: imageLoaded)

@@ -141,9 +141,14 @@ struct AlbumStackCell: View {
 /// 因此这里单独按 asset.localIdentifier 缓存）
 struct AlbumStackCoverImage: View {
     let asset: PHAsset
+    var targetSize: CGSize = CGSize(width: 600, height: 800)
 
     @State private var image: UIImage?
     private static let cache = NSCache<NSString, UIImage>()
+
+    private var cacheKey: NSString {
+        "\(asset.localIdentifier)_\(Int(targetSize.width))x\(Int(targetSize.height))" as NSString
+    }
 
     var body: some View {
         Group {
@@ -156,15 +161,18 @@ struct AlbumStackCoverImage: View {
                     .fill(Color(.systemGray5))
             }
         }
-        .onAppear { load() }
+        .task(id: asset.localIdentifier) {
+            load()
+        }
     }
 
     private func load() {
-        let key = asset.localIdentifier as NSString
+        let key = cacheKey
         if let cached = Self.cache.object(forKey: key) {
             image = cached
             return
         }
+        image = nil
 
 #if DEBUG
         if let preview = PreviewAssetLoader.image(named: asset.localIdentifier) {
@@ -179,16 +187,20 @@ struct AlbumStackCoverImage: View {
         options.isNetworkAccessAllowed = true
         options.isSynchronous = false
 
+        let requestIdentifier = asset.localIdentifier
         PHImageManager.default().requestImage(
             for: asset,
-            targetSize: CGSize(width: 600, height: 800),
+            targetSize: targetSize,
             contentMode: .aspectFill,
             options: options
         ) { img, info in
             let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
             guard let img, !isDegraded else { return }   // 只采用最终高清帧
             Self.cache.setObject(img, forKey: key)
-            image = img
+            Task { @MainActor in
+                guard asset.localIdentifier == requestIdentifier else { return }
+                image = img
+            }
         }
     }
 }

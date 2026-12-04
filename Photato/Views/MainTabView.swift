@@ -358,7 +358,6 @@ struct MainTabView: View {
                         albumManager: albumMgr,
                         onThisDayManager: onThisDayManager,
                         timelineArchiveManager: timelineArchiveManager,
-                        organizeManager: organizeManager,
                         onAlbumSelect: { album in
                             selectedAlbum = album
                             Task { [album] in
@@ -369,12 +368,6 @@ struct MainTabView: View {
                         },
                         onYearGroupSelect: { group in
                             albumsPath.append(AlbumsDestination.onThisDay(group))
-                        },
-                        onCategorySelect: { category in
-                            albumsPath.append(AlbumsDestination.categoryResults(category))
-                        },
-                        onAllPhotosSelect: {
-                            albumsPath.append(AlbumsDestination.allPhotos)
                         },
                         onMonthArchiveSelect: { item in
                             albumsPath.append(AlbumsDestination.monthArchive(item))
@@ -409,9 +402,6 @@ struct MainTabView: View {
                 }
                 if !timelineArchiveManager.hasLoadedOnce {
                     Task { await timelineArchiveManager.loadTimeline() }
-                }
-                if organizeManager.stat(for: .videos) == 0 && !organizeManager.isAnalyzing {
-                    Task { await organizeManager.quickAnalysis() }
                 }
                 await albumMgr.fetchUserAlbums()
             }
@@ -456,30 +446,6 @@ struct MainTabView: View {
                 case .onThisDay(let group):
                     OnThisDayPhotoListView(
                         group: group,
-                        photoManager: photoManager
-                    )
-                case .categoryResults(let category):
-                    OrganizeResultsView(
-                        organizeManager: organizeManager,
-                        category: category,
-                        photoManager: photoManager
-                    )
-                case .allPhotos:
-                    PhotoStreamView(
-                        streamTitle: String(localized: "All Photos"),
-                        fetchPhotos: {
-                            await Task.detached(priority: .userInitiated) {
-                                let options = PHFetchOptions()
-                                options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-                                options.predicate = NSPredicate(format: "isHidden == false")
-                                let result = PHAsset.fetchAssets(with: options)
-                                var list: [PhotoAsset] = []
-                                result.enumerateObjects { asset, _, _ in
-                                    list.append(PhotoAsset(asset: asset))
-                                }
-                                return list
-                            }.value
-                        },
                         photoManager: photoManager
                     )
                 case .monthArchive(let item):

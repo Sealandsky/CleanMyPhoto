@@ -3,6 +3,7 @@ import UIKit
 
 // MARK: - WelcomePage 欢迎页面
 struct WelcomePage: View {
+    @Environment(\.dismiss) private var dismiss
     @AppStorage("hasShownWelcome") private var hasShownWelcome: Bool = false
     @AppStorage("hasShownMembership") private var hasShownMembership: Bool = false
 
@@ -52,6 +53,7 @@ struct WelcomePage: View {
             // MARK: 底部继续按钮（原生 Liquid Glass 全圆角胶囊风格，点击延续原 WelcomePage 逻辑：进入付费墙/主页）
             LiquidGlassCapsuleButton {
                 hasShownWelcome = true
+                dismiss()
             } label: {
                 Text(String(localized: "Continue"))
             }
@@ -103,54 +105,54 @@ struct OrbitingPhotoCardsView: View {
     var autoRotate: Bool = true                // 静止时是否自动慢速巡航
     var onSelectCard: ((OrbitCardItem) -> Void)?
 
-    // 预设 8 张示例卡片
+    // 预设 8 张示例卡片（适中明度、高饱和度饱满渐变）
     var items: [OrbitCardItem] = [
         .init(
             imageName: "photo_sample_1",
             systemIcon: "mountain.2.fill",
-            placeholderColors: [Color(red: 0.35, green: 0.55, blue: 0.95), Color(red: 0.15, green: 0.25, blue: 0.65)],
+            placeholderColors: [Color(hue: 0.56, saturation: 0.78, brightness: 0.90), Color(hue: 0.62, saturation: 0.85, brightness: 0.76)],
             tag: "Nature"
         ),
         .init(
             imageName: "photo_sample_2",
             systemIcon: "sunset.fill",
-            placeholderColors: [Color(red: 0.98, green: 0.45, blue: 0.35), Color(red: 0.85, green: 0.20, blue: 0.45)],
+            placeholderColors: [Color(hue: 0.04, saturation: 0.80, brightness: 0.92), Color(hue: 0.93, saturation: 0.84, brightness: 0.78)],
             tag: "Sunset"
         ),
         .init(
             imageName: "photo_sample_3",
             systemIcon: "person.crop.rectangle.fill",
-            placeholderColors: [Color(red: 0.92, green: 0.72, blue: 0.85), Color(red: 0.65, green: 0.40, blue: 0.75)],
+            placeholderColors: [Color(hue: 0.88, saturation: 0.68, brightness: 0.90), Color(hue: 0.77, saturation: 0.78, brightness: 0.76)],
             tag: "Portrait"
         ),
         .init(
             imageName: "photo_sample_4",
             systemIcon: "leaf.fill",
-            placeholderColors: [Color(red: 0.40, green: 0.82, blue: 0.65), Color(red: 0.18, green: 0.52, blue: 0.40)],
+            placeholderColors: [Color(hue: 0.40, saturation: 0.74, brightness: 0.86), Color(hue: 0.45, saturation: 0.84, brightness: 0.68)],
             tag: "Forest"
         ),
         .init(
             imageName: "photo_sample_5",
             systemIcon: "water.waves",
-            placeholderColors: [Color(red: 0.25, green: 0.75, blue: 0.92), Color(red: 0.10, green: 0.45, blue: 0.70)],
+            placeholderColors: [Color(hue: 0.51, saturation: 0.78, brightness: 0.90), Color(hue: 0.57, saturation: 0.86, brightness: 0.74)],
             tag: "Ocean"
         ),
         .init(
             imageName: "photo_sample_6",
             systemIcon: "sparkles",
-            placeholderColors: [Color(red: 0.98, green: 0.82, blue: 0.45), Color(red: 0.92, green: 0.55, blue: 0.25)],
+            placeholderColors: [Color(hue: 0.13, saturation: 0.82, brightness: 0.92), Color(hue: 0.07, saturation: 0.88, brightness: 0.80)],
             tag: "Urban"
         ),
         .init(
             imageName: "photo_sample_7",
             systemIcon: "camera.macro",
-            placeholderColors: [Color(red: 0.85, green: 0.35, blue: 0.65), Color(red: 0.45, green: 0.15, blue: 0.55)],
+            placeholderColors: [Color(hue: 0.90, saturation: 0.78, brightness: 0.88), Color(hue: 0.82, saturation: 0.85, brightness: 0.72)],
             tag: "Macro"
         ),
         .init(
             imageName: "photo_sample_8",
             systemIcon: "moon.stars.fill",
-            placeholderColors: [Color(red: 0.16, green: 0.18, blue: 0.38), Color(red: 0.32, green: 0.18, blue: 0.52)],
+            placeholderColors: [Color(hue: 0.69, saturation: 0.72, brightness: 0.84), Color(hue: 0.74, saturation: 0.82, brightness: 0.68)],
             tag: "Night"
         )
     ]
@@ -309,7 +311,7 @@ private struct OrbitCardItemView: View {
 
         // 4. 景深参数映射
         let scale = 0.62 + depth * 0.50
-        let opacity = 0.70 + depth * 0.30
+        let opacity = 0.82 + depth * 0.18
         let shadowRadius = 5.0 + depth * 16.0
         let shadowY = 3.0 + depth * 10.0
 
@@ -358,7 +360,6 @@ private struct PhotoCardContentView: View {
                             .scaledToFit()
                             .frame(width: width * 0.32, height: height * 0.32)
                             .foregroundColor(.white.opacity(0.92))
-                            .shadow(color: .black.opacity(0.2), radius: 3, x: 0, y: 1)
                     }
                 }
             }

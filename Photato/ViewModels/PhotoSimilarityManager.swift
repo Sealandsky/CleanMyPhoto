@@ -16,6 +16,8 @@ public class PhotoFingerprint: NSManagedObject {
     @NSManaged public var pixelHeight: Int32
     @NSManaged public var computedAt: Date
     @NSManaged public var fileSize: Int64
+    @NSManaged public var mediaType: Int16
+    @NSManaged public var duration: Double
 
     @nonobjc public class func fetchRequest() -> NSFetchRequest<PhotoFingerprint> {
         return NSFetchRequest<PhotoFingerprint>(entityName: "PhotoFingerprint")
@@ -60,6 +62,7 @@ final class PhotoSimilarityManager {
         let storeURL = appSupportURL.appendingPathComponent("PhotoSimilarity.sqlite")
         let description = NSPersistentStoreDescription(url: storeURL)
         description.setOption(true as NSNumber, forKey: NSMigratePersistentStoresAutomaticallyOption)
+        description.setOption(true as NSNumber, forKey: NSInferMappingModelAutomaticallyOption)
         container.persistentStoreDescriptions = [description]
 
         container.loadPersistentStores { _, error in
@@ -155,7 +158,22 @@ final class PhotoSimilarityManager {
         fileSizeAttr.isOptional = false
         fileSizeAttr.defaultValue = 0
 
-        entity.properties = [localId, dhashAttr, creationDate, width, height, computedAt, fileSizeAttr]
+        let mediaTypeAttr = NSAttributeDescription()
+        mediaTypeAttr.name = "mediaType"
+        mediaTypeAttr.attributeType = .integer16AttributeType
+        mediaTypeAttr.isOptional = false
+        mediaTypeAttr.defaultValue = Int16(PHAssetMediaType.image.rawValue)
+
+        let durationAttr = NSAttributeDescription()
+        durationAttr.name = "duration"
+        durationAttr.attributeType = .doubleAttributeType
+        durationAttr.isOptional = false
+        durationAttr.defaultValue = 0.0
+
+        entity.properties = [
+            localId, dhashAttr, creationDate, width, height, computedAt,
+            fileSizeAttr, mediaTypeAttr, durationAttr
+        ]
 
         // localIdentifier 是缓存读写的主查询键（IN 分块预取 / 逐条 upsert），显式建索引
         let indexElement = NSFetchIndexElementDescription(property: localId, collationType: .binary)
@@ -398,7 +416,9 @@ final class PhotoSimilarityManager {
             upsertFileSize(asset.localIdentifier, size: size,
                            creationDate: asset.creationDate,
                            pixelWidth: Int32(asset.pixelWidth),
-                           pixelHeight: Int32(asset.pixelHeight))
+                           pixelHeight: Int32(asset.pixelHeight),
+                           mediaType: Int16(asset.mediaType.rawValue),
+                           duration: asset.duration)
         }
         return size
     }
@@ -431,18 +451,33 @@ final class PhotoSimilarityManager {
         var processed = total - misses.count
         progress?(processed, total)
 
-        var pending: [(identifier: String, size: Int64, creationDate: Date?, pixelWidth: Int32, pixelHeight: Int32)] = []
+        typealias MeasureResult = (
+            identifier: String,
+            size: Int64,
+            creationDate: Date?,
+            pixelWidth: Int32,
+            pixelHeight: Int32,
+            mediaType: Int16,
+            duration: Double
+        )
+        var pending: [MeasureResult] = []
         pending.reserveCapacity(misses.count)
 
-        typealias MeasureResult = (identifier: String, size: Int64, creationDate: Date?, pixelWidth: Int32, pixelHeight: Int32)
         await withTaskGroup(of: MeasureResult.self) { group in
             var iterator = misses.makeIterator()
             func enqueueNext() {
                 guard !Task.isCancelled, let asset = iterator.next() else { return }
                 group.addTask {
                     let size = PHAssetSizeHelper.getFileSize(asset)
-                    return (asset.localIdentifier, size, asset.creationDate,
-                            Int32(asset.pixelWidth), Int32(asset.pixelHeight))
+                    return (
+                        asset.localIdentifier,
+                        size,
+                        asset.creationDate,
+                        Int32(asset.pixelWidth),
+                        Int32(asset.pixelHeight),
+                        Int16(asset.mediaType.rawValue),
+                        asset.duration
+                    )
                 }
             }
             for _ in 0..<8 { enqueueNext() }
@@ -478,6 +513,7 @@ final class PhotoSimilarityManager {
             var map: [String: Int64] = [:]
             for fp in (try? context.fetch(request)) ?? [] where fp.fileSize > 0 {
                 map[fp.localIdentifier] = fp.fileSize
+                PHAssetSizeHelper.setCachedSize(fp.fileSize, forIdentifier: fp.localIdentifier)
             }
             return map
         }
@@ -485,7 +521,7 @@ final class PhotoSimilarityManager {
 
     /// 批量写回文件大小：分块取已存在行后统一赋值，单次 save
     private func batchUpsertFileSizes(
-        _ items: [(identifier: String, size: Int64, creationDate: Date?, pixelWidth: Int32, pixelHeight: Int32)]
+        _ items: [(identifier: String, size: Int64, creationDate: Date?, pixelWidth: Int32, pixelHeight: Int32, mediaType: Int16, duration: Double)]
     ) {
         guard !items.isEmpty else { return }
 
@@ -513,6 +549,8 @@ final class PhotoSimilarityManager {
                 fp.pixelHeight = item.pixelHeight
             }
             fp.fileSize = item.size
+            fp.mediaType = item.mediaType
+            fp.duration = item.duration
             fp.computedAt = Date()
         }
         try? context.save()
@@ -525,8 +563,8 @@ final class PhotoSimilarityManager {
 
         let request = PhotoFingerprint.fetchRequest()
         request.predicate = NSPredicate(
-            format: "fileSize >= %lld OR (pixelWidth * pixelHeight >= %d AND fileSize >= %lld)",
-            minSize, highResThreshold, highResMinSize
+            format: "mediaType == %d AND (fileSize >= %lld OR (pixelWidth * pixelHeight >= %d AND fileSize >= %lld))",
+            PHAssetMediaType.image.rawValue, minSize, highResThreshold, highResMinSize
         )
 
         let results = (try? context.fetch(request)) ?? []
@@ -537,7 +575,36 @@ final class PhotoSimilarityManager {
 
         return OrganizeScanGroup(
             category: .largeFiles,
-            title: String(localized: "Large Files"),
+            title: String(localized: "Large Photos"),
+            localIdentifiers: sorted.map { $0.localIdentifier },
+            potentialSpaceSaved: totalSize
+        )
+    }
+
+    func largeVideoGroup() -> OrganizeScanGroup? {
+        let minSize: Int64 = 50 * 1024 * 1024
+        let minDuration: Double = 60.0
+
+        let request = PhotoFingerprint.fetchRequest()
+        request.predicate = NSPredicate(
+            format: "mediaType == %d AND (fileSize >= %lld OR duration >= %f)",
+            PHAssetMediaType.video.rawValue, minSize, minDuration
+        )
+
+        let results = (try? context.fetch(request)) ?? []
+        guard !results.isEmpty else { return nil }
+
+        let sorted = results.sorted {
+            if $0.fileSize != $1.fileSize {
+                return $0.fileSize > $1.fileSize
+            }
+            return $0.duration > $1.duration
+        }
+        let totalSize = sorted.reduce(Int64(0)) { $0 + $1.fileSize }
+
+        return OrganizeScanGroup(
+            category: .largeVideos,
+            title: String(localized: "Large Videos"),
             localIdentifiers: sorted.map { $0.localIdentifier },
             potentialSpaceSaved: totalSize
         )
@@ -545,8 +612,10 @@ final class PhotoSimilarityManager {
 
     func lowQualityGroup() -> OrganizeScanGroup? {
         let request = PhotoFingerprint.fetchRequest()
-        request.predicate = NSPredicate(format: "pixelWidth * pixelHeight < %d AND fileSize <= %lld AND fileSize > 0",
-                                        1920 * 1080, 50 * 1024)
+        request.predicate = NSPredicate(
+            format: "mediaType == %d AND pixelWidth * pixelHeight < %d AND fileSize <= %lld AND fileSize > 0",
+            PHAssetMediaType.image.rawValue, 1920 * 1080, 50 * 1024
+        )
 
         let results = (try? context.fetch(request)) ?? []
         guard !results.isEmpty else { return nil }
@@ -624,13 +693,16 @@ final class PhotoSimilarityManager {
     }
 
     private func upsertFileSize(_ identifier: String, size: Int64,
-                                 creationDate: Date?, pixelWidth: Int32, pixelHeight: Int32) {
+                                creationDate: Date?, pixelWidth: Int32, pixelHeight: Int32,
+                                mediaType: Int16, duration: Double) {
         let request = PhotoFingerprint.fetchRequest()
         request.predicate = NSPredicate(format: "localIdentifier == %@", identifier)
         request.fetchLimit = 1
 
         if let fp = try? context.fetch(request).first {
             fp.fileSize = size
+            fp.mediaType = mediaType
+            fp.duration = duration
         } else {
             let fp = PhotoFingerprint(context: context)
             fp.localIdentifier = identifier
@@ -639,6 +711,8 @@ final class PhotoSimilarityManager {
             fp.pixelWidth = pixelWidth
             fp.pixelHeight = pixelHeight
             fp.fileSize = size
+            fp.mediaType = mediaType
+            fp.duration = duration
             fp.computedAt = Date()
         }
         try? context.save()

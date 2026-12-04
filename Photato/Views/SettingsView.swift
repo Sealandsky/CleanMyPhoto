@@ -13,6 +13,9 @@ struct SettingsView: View {
     @State private var totalLibraryCount = 0
     @State private var showMembership = false
     @State private var showFeedback = false
+    #if DEBUG
+    @State private var showDebugWelcome = false
+    #endif
     @Environment(GridSettings.self) private var gridSettings
 
     /// 比例选项的当前显示文案（原比例 / 1:1 / 3:4）
@@ -62,6 +65,11 @@ struct SettingsView: View {
         .sheet(isPresented: $showFeedback) {
             FeedbackView()
         }
+        #if DEBUG
+        .fullScreenCover(isPresented: $showDebugWelcome) {
+            WelcomePage()
+        }
+        #endif
     }
 
     // MARK: - Sections
@@ -394,6 +402,20 @@ struct SettingsView: View {
                     Text("Test Cleanup Result Page")
                         .font(.system(size: 17, weight: .semibold, design: .rounded))
                         .foregroundColor(.green)
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 60)
+
+            Button {
+                showDebugWelcome = true
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsIconView(systemName: "hand.wave", color: .indigo)
+                    Text("Open Welcome Page")
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .foregroundColor(.indigo)
                     Spacer()
                 }
             }

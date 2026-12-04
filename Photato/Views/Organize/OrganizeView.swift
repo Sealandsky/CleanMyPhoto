@@ -11,15 +11,14 @@ struct OrganizeView: View {
     @State private var totalLibraryCount = 0
 
     // MARK: - 分类分组定义
-    /// 功能类型：智能清理核心分类，计入可清理照片统计
-    private static let functionCategories: [OrganizeCategory] = [
-        .similar,
-        .duplicates,
-        .largeFiles,
-        .blurry,
-        .poorFace,
-        .lowQuality
-    ]
+    /// 功能类型：智能清理核心分类，计入可清理照片统计（单一数据源，与 PhotoOrganizeManager 对齐）
+    private static let functionCategories: [OrganizeCategory] = PhotoOrganizeManager.functionCategories
+    private static let heroCategories: [OrganizeCategory] = [.similar, .duplicates]
+    private static let compactFunctionCategories: [OrganizeCategory] = PhotoOrganizeManager.functionCategories.filter {
+        $0 != .similar && $0 != .duplicates
+    }
+    /// 内容分类 / 实用工具：独立分组展示，不计入可清理照片统计
+    private static let utilityCategories: [OrganizeCategory] = PhotoOrganizeManager.utilityCategories
 
     // MARK: - 投影规范
     private static let cardShadowColor = Color.black.opacity(0.06)
@@ -29,8 +28,12 @@ struct OrganizeView: View {
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
+    private var heroGridColumns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 12), count: 2)
+    }
+
     // 在 iPhone Duo 展开屏等宽屏设备上使用 4 列偶数网格，避开中央折痕
-    private var smartCleanupColumns: [GridItem] {
+    private var gridColumns: [GridItem] {
         let count = horizontalSizeClass == .regular ? 4 : 2
         return Array(repeating: GridItem(.flexible(), spacing: 12), count: count)
     }
@@ -46,19 +49,15 @@ struct OrganizeView: View {
                     junkPercentage: junkPercentage
                 )
 
-                // 2. 智能清理分类 (自适应网格纯白卡片)
-                VStack(alignment: .leading, spacing: 10) {
-                    sectionHeader(title: String(localized: "Smart Cleanup"))
+                // 2. 智能清理分类（相似/重复视觉大卡 + 其余功能卡片方案二，计入 junkCount）
+                smartCleanupSection
 
-                    LazyVGrid(
-                        columns: smartCleanupColumns,
-                        spacing: 12
-                    ) {
-                        ForEach(Self.functionCategories) { category in
-                            metricCard(for: category)
-                        }
-                    }
-                }
+                // 3. 实用工具 (独立展示二维码/文档/截图，不计入 junkCount)
+                categorySection(
+                    title: String(localized: "Utilities"),
+                    categories: Self.utilityCategories,
+                    showCleanBadge: false
+                )
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
@@ -93,18 +92,89 @@ struct OrganizeView: View {
         return min(1.0, max(0.03, Double(junkCount) / Double(totalLibraryCount)))
     }
 
-    // MARK: - 分类卡片生成器 (2x2 纯白卡片)
-    private func metricCard(for category: OrganizeCategory) -> some View {
+    private var smartCleanupSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader(title: String(localized: "Smart Cleanup"))
+
+            VStack(spacing: 12) {
+                LazyVGrid(
+                    columns: heroGridColumns,
+                    spacing: 12
+                ) {
+                    ForEach(Self.heroCategories) { category in
+                        heroCard(for: category)
+                    }
+                }
+
+                LazyVGrid(
+                    columns: gridColumns,
+                    spacing: 12
+                ) {
+                    ForEach(Self.compactFunctionCategories) { category in
+                        metricCard(for: category, showCleanBadge: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func categorySection(title: String, categories: [OrganizeCategory], showCleanBadge: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader(title: title)
+
+            LazyVGrid(
+                columns: gridColumns,
+                spacing: 12
+            ) {
+                ForEach(categories) { category in
+                    metricCard(for: category, showCleanBadge: showCleanBadge)
+                }
+            }
+        }
+    }
+
+    private func requiresFullScan(_ category: OrganizeCategory) -> Bool {
+        PhotoOrganizeManager.fullScanCategories.contains(category)
+    }
+
+    private func cardState(for category: OrganizeCategory) -> (count: Int, totalSizeBytes: Int64?, isLoading: Bool, isPending: Bool) {
         let count = organizeManager.stat(for: category)
+        let totalSizeBytes = organizeManager.totalSize(for: category)
         let isCategoryLoading = organizeManager.isCategoryLoading(category)
-        let isFunctional = Self.functionCategories.contains(category)
-        let isPending = isFunctional && !organizeManager.hasCompletedFullScan && !organizeManager.isAnalyzing
+        let isPending = requiresFullScan(category) && !organizeManager.hasCompletedFullScan && !organizeManager.isAnalyzing
+        return (count, totalSizeBytes, isCategoryLoading, isPending)
+    }
+
+    private func heroCard(for category: OrganizeCategory) -> some View {
+        let state = cardState(for: category)
+        let previewIDs = organizeManager.previewIdentifiers(
+            for: category,
+            excluding: photoManager.pendingDeletionIDs
+        )
+
+        return OrganizeHeroCard(
+            category: category,
+            count: state.count,
+            totalSizeBytes: state.totalSizeBytes,
+            isLoading: state.isLoading,
+            isPending: state.isPending,
+            previewIdentifiers: previewIDs
+        ) {
+            handleCategoryTap(category)
+        }
+    }
+
+    // MARK: - 分类卡片生成器 (2x2 纯白卡片)
+    private func metricCard(for category: OrganizeCategory, showCleanBadge: Bool) -> some View {
+        let state = cardState(for: category)
 
         return OrganizeMetricCard(
             category: category,
-            count: count,
-            isLoading: isCategoryLoading,
-            isPending: isPending
+            count: state.count,
+            totalSizeBytes: state.totalSizeBytes,
+            isLoading: state.isLoading,
+            isPending: state.isPending,
+            showCleanBadge: showCleanBadge
         ) {
             handleCategoryTap(category)
         }
@@ -112,8 +182,7 @@ struct OrganizeView: View {
 
     // MARK: - 统一分类点击逻辑
     private func handleCategoryTap(_ category: OrganizeCategory) {
-        let isFunctional = Self.functionCategories.contains(category)
-        let isPending = isFunctional && !organizeManager.hasCompletedFullScan && !organizeManager.isAnalyzing
+        let isPending = requiresFullScan(category) && !organizeManager.hasCompletedFullScan && !organizeManager.isAnalyzing
 
         if isPending {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -125,11 +194,11 @@ struct OrganizeView: View {
         }
     }
 
-    // MARK: - 分组标题组件
+    // MARK: - 分组标题组件（与设置页分组标题保持一致）
     private func sectionHeader(title: String) -> some View {
         Text(title)
-            .font(.system(.title3, design: .rounded).weight(.semibold))
-            .foregroundColor(.primary)
+            .font(.system(.footnote, design: .rounded).weight(.medium))
+            .foregroundColor(Color(.secondaryLabel))
             .padding(.horizontal, 4)
             .padding(.top, 4)
     }

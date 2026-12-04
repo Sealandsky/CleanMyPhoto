@@ -5,6 +5,7 @@ import CoreData
 import Vision
 import Observation
 import CoreML
+import ImageIO
 
 // MARK: - Core Data Object
 
@@ -13,8 +14,12 @@ public class PhotoQuality: NSManagedObject {
     @NSManaged public var localIdentifier: String
     @NSManaged public var blurScore: Double      // Laplacian variance; lower = blurrier. -1 = unknown/uncomputed.
     @NSManaged public var faceQuality: Double     // VNFaceObservation.faceCaptureQuality 0~1; -1 = no face detected.
-    @NSManaged public var aestheticsScore: Double // Vision aesthetics overallScore 0~1; -1 = not computed (only blur-band photos get it).
-    @NSManaged public var isUtility: Bool         // Vision aesthetics utility flag (screenshot/receipt/document lookalikes).
+    @NSManaged public var aestheticsScore: Double // Vision aesthetics overallScore; -1 = not computed.
+    @NSManaged public var isUtility: Bool         // Vision aesthetics utility flag (receipts, documents, whiteboards).
+    @NSManaged public var hasBarcode: Bool        // Qualifying QR code or barcode detected.
+    @NSManaged public var isScreenshot: Bool      // System screenshot flag (skips blur/face/utility; scans barcode only).
+    @NSManaged public var creationDate: Date?     // Asset creation date for newest-first sorting.
+    @NSManaged public var analysisVersion: Int16  // Pipeline version for incremental backfill.
     @NSManaged public var computedAt: Date
 
     @nonobjc public class func fetchRequest() -> NSFetchRequest<PhotoQuality> {
@@ -30,14 +35,30 @@ private nonisolated struct QualityData: Sendable {
     let faceQuality: Double
     let aestheticsScore: Double
     let isUtility: Bool
+    let hasBarcode: Bool
+    let isScreenshot: Bool
+    let creationDate: Date?
+    let analysisVersion: Int16
 }
 
-/// 一条待分析任务:全量分析(库中无行)或回填(已有行,仅模糊带照片补 aesthetics)
+private nonisolated struct SampledCGImage: Sendable {
+    let cgImage: CGImage
+    let orientation: CGImagePropertyOrientation
+}
+
+/// 一条待分析任务：按字段粒度记录是否需要重算/回填，避免重复跑已有信号
 nonisolated private struct QualityWorkItem: Sendable {
     let asset: PHAsset
+    let isScreenshot: Bool
+    let creationDate: Date?
     let cachedBlur: Double
     let cachedFace: Double
-    let isBackfill: Bool
+    let cachedAesthetics: Double
+    let cachedIsUtility: Bool
+    let cachedHasBarcode: Bool
+    let needsBlurAndFace: Bool
+    let needsAesthetics: Bool
+    let needsBarcode: Bool
 }
 
 // MARK: - PhotoQualityAnalyzer
@@ -72,8 +93,13 @@ final class PhotoQualityAnalyzer {
     nonisolated static let blurBandHigh: Double = 200.0   // Laplacian variance > this => definitely sharp, skip aesthetics
     nonisolated static let aestheticsThreshold: Double = 0.3  // in-band aesthetics overallScore < this => blurry
     nonisolated static let faceThreshold: Double = 0.3   // face capture quality < this => poor face
+    nonisolated static let barcodeMinMaxSideRatio: CGFloat = 0.05 // non-screenshot non-utility barcode max side >= 5% of frame
+    nonisolated static let barcodeMinAreaRatio: CGFloat = 0.0025  // or non-screenshot non-utility barcode area >= 0.25% of frame
     nonisolated static let thumbnailDimension: Int = 256  // long edge of the thumbnail used for Laplacian + face analysis
-    nonisolated static let aestheticsDimension: Int = 768 // long edge of the thumbnail used for aesthetics analysis
+    nonisolated static let aestheticsDimension: Int = 768 // fallback long edge for aesthetics when high-res local image is unavailable
+    nonisolated static let barcodeShortEdgeCap: CGFloat = 1440 // max short edge for crisp barcode decoding (preserves iPhone screenshot width)
+    nonisolated static let barcodeLongEdgeCap: CGFloat = 4096  // max long edge cap to avoid OOM on ultra-tall stitched screenshots
+    nonisolated static let currentAnalysisVersion: Int16 = 3 // v3: high-res local barcode sampling + DetectBarcodesRequest + relaxed threshold
 
     var isComputing = false
     var computingProgress: Double = 0
@@ -94,6 +120,7 @@ final class PhotoQualityAnalyzer {
         let storeURL = appSupportURL.appendingPathComponent("PhotoQuality.sqlite")
         let description = NSPersistentStoreDescription(url: storeURL)
         description.setOption(true as NSNumber, forKey: NSMigratePersistentStoresAutomaticallyOption)
+        description.setOption(true as NSNumber, forKey: NSInferMappingModelAutomaticallyOption)
         container.persistentStoreDescriptions = [description]
 
         container.loadPersistentStores { _, error in
@@ -162,12 +189,38 @@ final class PhotoQualityAnalyzer {
         utilityAttr.isOptional = false
         utilityAttr.defaultValue = false
 
+        let barcodeAttr = NSAttributeDescription()
+        barcodeAttr.name = "hasBarcode"
+        barcodeAttr.attributeType = .booleanAttributeType
+        barcodeAttr.isOptional = false
+        barcodeAttr.defaultValue = false
+
+        let screenshotAttr = NSAttributeDescription()
+        screenshotAttr.name = "isScreenshot"
+        screenshotAttr.attributeType = .booleanAttributeType
+        screenshotAttr.isOptional = false
+        screenshotAttr.defaultValue = false
+
+        let creationDateAttr = NSAttributeDescription()
+        creationDateAttr.name = "creationDate"
+        creationDateAttr.attributeType = .dateAttributeType
+        creationDateAttr.isOptional = true
+
+        let versionAttr = NSAttributeDescription()
+        versionAttr.name = "analysisVersion"
+        versionAttr.attributeType = .integer16AttributeType
+        versionAttr.isOptional = false
+        versionAttr.defaultValue = Int16(1)
+
         let computedAt = NSAttributeDescription()
         computedAt.name = "computedAt"
         computedAt.attributeType = .dateAttributeType
         computedAt.isOptional = false
 
-        entity.properties = [localId, blurAttr, faceAttr, aestheticsAttr, utilityAttr, computedAt]
+        entity.properties = [
+            localId, blurAttr, faceAttr, aestheticsAttr, utilityAttr,
+            barcodeAttr, screenshotAttr, creationDateAttr, versionAttr, computedAt
+        ]
 
         model.entities = [entity]
         return model
@@ -175,33 +228,79 @@ final class PhotoQualityAnalyzer {
 
     // MARK: - Incremental Analysis
 
-    func computeIfNeeded(assets fetchResult: PHFetchResult<PHAsset>) async {
+    func computeIfNeeded(
+        assets fetchResult: PHFetchResult<PHAsset>,
+        progress: (@MainActor (_ processed: Int, _ total: Int) -> Void)? = nil
+    ) async {
         let cached = loadCachedState()
 
+        var liveIdentifiers = Set<String>()
+        liveIdentifiers.reserveCapacity(fetchResult.count)
         var workItems: [QualityWorkItem] = []
         fetchResult.enumerateObjects { asset, _, _ in
-            // Skip screenshots: always sharp, never contain faces — quality
-            // analysis is meaningless for them and they often dominate a library.
-            guard asset.mediaType == .image,
-                  !asset.mediaSubtypes.contains(.photoScreenshot) else { return }
+            guard asset.mediaType == .image else { return }
+            liveIdentifiers.insert(asset.localIdentifier)
+            let isScreenshot = asset.mediaSubtypes.contains(.photoScreenshot)
+
             if let row = cached.scores[asset.localIdentifier] {
-                // 已有缓存:仅模糊带内、aesthetics 尚未算成的照片需要回填;
-                // 带外照片无需 aesthetics,行在即视为完成
-                if row.aestheticsScore < 0,
-                   row.blurScore >= Self.blurBandLow,
-                   row.blurScore <= Self.blurBandHigh {
+                guard row.analysisVersion < Self.currentAnalysisVersion else { return }
+
+                if isScreenshot {
                     workItems.append(QualityWorkItem(
                         asset: asset,
+                        isScreenshot: true,
+                        creationDate: asset.creationDate,
+                        cachedBlur: -1,
+                        cachedFace: -1,
+                        cachedAesthetics: -1,
+                        cachedIsUtility: false,
+                        cachedHasBarcode: row.hasBarcode,
+                        needsBlurAndFace: false,
+                        needsAesthetics: false,
+                        needsBarcode: true
+                    ))
+                } else {
+                    // 老版本缓存复用已算好的清晰度/人脸/美学，仅补齐缺失的 aesthetics(带外清晰图) 与条码检测
+                    let needsBlurAndFace = row.blurScore < 0
+                    let needsAesthetics = row.aestheticsScore < 0
+                    workItems.append(QualityWorkItem(
+                        asset: asset,
+                        isScreenshot: false,
+                        creationDate: asset.creationDate,
                         cachedBlur: row.blurScore,
                         cachedFace: row.faceQuality,
-                        isBackfill: true
+                        cachedAesthetics: row.aestheticsScore,
+                        cachedIsUtility: row.isUtility,
+                        cachedHasBarcode: row.hasBarcode,
+                        needsBlurAndFace: needsBlurAndFace,
+                        needsAesthetics: needsAesthetics,
+                        needsBarcode: true
                     ))
                 }
             } else {
                 workItems.append(QualityWorkItem(
-                    asset: asset, cachedBlur: -1, cachedFace: -1, isBackfill: false
+                    asset: asset,
+                    isScreenshot: isScreenshot,
+                    creationDate: asset.creationDate,
+                    cachedBlur: -1,
+                    cachedFace: -1,
+                    cachedAesthetics: -1,
+                    cachedIsUtility: false,
+                    cachedHasBarcode: false,
+                    needsBlurAndFace: !isScreenshot,
+                    needsAesthetics: !isScreenshot,
+                    needsBarcode: true
                 ))
             }
+        }
+
+        // 清理已在系统相册中被永久删除的失效缓存行，避免重扫后数量不降
+        let staleObjects = cached.objects.filter { !liveIdentifiers.contains($0.key) }.values
+        if !staleObjects.isEmpty {
+            for obj in staleObjects {
+                context.delete(obj)
+            }
+            try? context.save()
         }
 
         guard !workItems.isEmpty else { return }
@@ -211,9 +310,9 @@ final class PhotoQualityAnalyzer {
         currentStep = String(localized: "Analyzing photo quality...")
 
         let total = workItems.count
-        // Vision + image decode are CPU-bound, so going wider than the core
-        // count just adds contention. Reserve one core for the UI.
-        let maxConcurrency = max(2, ProcessInfo.processInfo.activeProcessorCount - 1)
+        progress?(0, total)
+        // High-res barcode decode uses larger bitmaps; cap concurrency at 4 to keep memory lean.
+        let maxConcurrency = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount - 1))
 
         // Process in batches: each batch runs its photos in parallel, then
         // flushes to Core Data in one transaction back on the main actor.
@@ -251,6 +350,7 @@ final class PhotoQualityAnalyzer {
                     if shouldUpdate {
                         self.computingProgress = Double(currentTotal) / Double(total)
                         self.currentStep = String(localized: "Analyzing \(currentTotal)/\(total)...")
+                        progress?(currentTotal, total)
                     }
 
                     if !Task.isCancelled, let nextItem = iterator.next() {
@@ -278,17 +378,17 @@ final class PhotoQualityAnalyzer {
 
     func blurryGroup() -> OrganizeScanGroup? {
         let request = PhotoQuality.fetchRequest()
-        // 进组两类:方差硬糊(带下界以下);带内被 aesthetics 判糊且非功能图
-        // (utility 命中的截图/单据/文档不按美学打分,留给后续独立分组)
+        // 进组两类:方差硬糊(带下界以下);模糊带内被 aesthetics 判糊且非实用图
+        // 限制 blurScore <= blurBandHigh，避免清晰但美学低分的照片误入模糊分组
         request.predicate = NSPredicate(
-            format: "blurScore >= 0 AND (blurScore < %f OR (aestheticsScore >= 0 AND aestheticsScore < %f AND isUtility == NO))",
-            Self.blurBandLow, Self.aestheticsThreshold
+            format: "isScreenshot == NO AND blurScore >= 0 AND (blurScore < %f OR (blurScore <= %f AND aestheticsScore >= 0 AND aestheticsScore < %f AND isUtility == NO))",
+            Self.blurBandLow, Self.blurBandHigh, Self.aestheticsThreshold
         )
 
         let results = (try? context.fetch(request)) ?? []
         guard !results.isEmpty else { return nil }
 
-        // Worst first: aesthetics 分数优先(0~1),缺失时用归一化方差兜底
+        // Worst first: aesthetics 分数优先，缺失时用归一化方差兜底
         func rank(_ q: PhotoQuality) -> Double {
             q.aestheticsScore >= 0 ? q.aestheticsScore : min(q.blurScore / Self.blurBandHigh, 1.0)
         }
@@ -303,7 +403,10 @@ final class PhotoQualityAnalyzer {
 
     func poorFaceGroup() -> OrganizeScanGroup? {
         let request = PhotoQuality.fetchRequest()
-        request.predicate = NSPredicate(format: "faceQuality >= 0 AND faceQuality < %f", Self.faceThreshold)
+        request.predicate = NSPredicate(
+            format: "isScreenshot == NO AND faceQuality >= 0 AND faceQuality < %f",
+            Self.faceThreshold
+        )
 
         let results = (try? context.fetch(request)) ?? []
         guard !results.isEmpty else { return nil }
@@ -315,6 +418,36 @@ final class PhotoQualityAnalyzer {
             category: .poorFace,
             title: String(localized: "Blurry Faces"),
             localIdentifiers: sorted.map { $0.localIdentifier }
+        )
+    }
+
+    func qrCodeGroup() -> OrganizeScanGroup? {
+        let request = PhotoQuality.fetchRequest()
+        request.predicate = NSPredicate(format: "hasBarcode == YES")
+        request.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+
+        let results = (try? context.fetch(request)) ?? []
+        guard !results.isEmpty else { return nil }
+
+        return OrganizeScanGroup(
+            category: .qrCodes,
+            title: String(localized: "QR & Barcodes"),
+            localIdentifiers: results.map { $0.localIdentifier }
+        )
+    }
+
+    func documentGroup() -> OrganizeScanGroup? {
+        let request = PhotoQuality.fetchRequest()
+        request.predicate = NSPredicate(format: "isScreenshot == NO AND isUtility == YES")
+        request.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+
+        let results = (try? context.fetch(request)) ?? []
+        guard !results.isEmpty else { return nil }
+
+        return OrganizeScanGroup(
+            category: .documents,
+            title: String(localized: "Documents"),
+            localIdentifiers: results.map { $0.localIdentifier }
         )
     }
 
@@ -333,6 +466,9 @@ final class PhotoQualityAnalyzer {
         let blurScore: Double
         let faceQuality: Double
         let aestheticsScore: Double
+        let isUtility: Bool
+        let hasBarcode: Bool
+        let analysisVersion: Int16
     }
 
     /// 一次取全量缓存行:scores 用于跳过/回填判定,objects 用于回填时就地更新,
@@ -349,7 +485,10 @@ final class PhotoQualityAnalyzer {
             scores[row.localIdentifier] = CachedRow(
                 blurScore: row.blurScore,
                 faceQuality: row.faceQuality,
-                aestheticsScore: row.aestheticsScore
+                aestheticsScore: row.aestheticsScore,
+                isUtility: row.isUtility,
+                hasBarcode: row.hasBarcode,
+                analysisVersion: row.analysisVersion
             )
             objects[row.localIdentifier] = row
         }
@@ -366,6 +505,10 @@ final class PhotoQualityAnalyzer {
             q.faceQuality = item.faceQuality
             q.aestheticsScore = item.aestheticsScore
             q.isUtility = item.isUtility
+            q.hasBarcode = item.hasBarcode
+            q.isScreenshot = item.isScreenshot
+            q.creationDate = item.creationDate
+            q.analysisVersion = item.analysisVersion
             q.computedAt = Date()
         }
         try? context.save()
@@ -376,40 +519,107 @@ final class PhotoQualityAnalyzer {
     nonisolated private static func analyze(item: QualityWorkItem) async -> QualityData {
         let id = item.asset.localIdentifier
 
-        if Task.isCancelled {
-            return QualityData(
-                localIdentifier: id, blurScore: -1, faceQuality: -1,
-                aestheticsScore: -1, isUtility: false
+        func cancelledResult() -> QualityData {
+            QualityData(
+                localIdentifier: id,
+                blurScore: -1,
+                faceQuality: -1,
+                aestheticsScore: -1,
+                isUtility: false,
+                hasBarcode: false,
+                isScreenshot: item.isScreenshot,
+                creationDate: item.creationDate,
+                analysisVersion: currentAnalysisVersion
             )
         }
 
-        // 回填:模糊带照片只补 aesthetics,已落库的 Laplacian / face 直接沿用
-        if item.isBackfill {
-            let (aesthetics, isUtility) = await aestheticsAnalysis(for: item.asset)
+        if Task.isCancelled { return cancelledResult() }
+
+        // 截图分支：不做清晰度/人脸/美学推理，改用高清本地采样检测条码（避免 .fastFormat 糊图漏检）
+        if item.isScreenshot {
+            let barcodeImage = requestBarcodeImage(for: item.asset)
+                ?? requestThumbnail(for: item.asset, dimension: aestheticsDimension)
+                ?? requestThumbnail(for: item.asset, dimension: thumbnailDimension)
+            let hasBarcode: Bool
+            if let barcodeImage {
+                hasBarcode = await detectQualifyingBarcode(
+                    in: barcodeImage.cgImage,
+                    orientation: barcodeImage.orientation,
+                    isScreenshot: true,
+                    isUtility: false
+                )
+            } else {
+                hasBarcode = false
+            }
             return QualityData(
                 localIdentifier: id,
-                blurScore: item.cachedBlur,
-                faceQuality: item.cachedFace,
-                aestheticsScore: aesthetics,
-                isUtility: isUtility
+                blurScore: -1,
+                faceQuality: -1,
+                aestheticsScore: -1,
+                isUtility: false,
+                hasBarcode: hasBarcode,
+                isScreenshot: true,
+                creationDate: item.creationDate,
+                analysisVersion: currentAnalysisVersion
             )
         }
 
-        guard let cgImage = requestThumbnail(for: item.asset, dimension: thumbnailDimension) else {
-            return QualityData(
-                localIdentifier: id, blurScore: -1, faceQuality: -1,
-                aestheticsScore: -1, isUtility: false
-            )
-        }
-        let blur = laplacianVariance(cgImage)
-        let face = faceCaptureQuality(cgImage)
+        var blur = item.cachedBlur
+        var face = item.cachedFace
+        var smallImage: SampledCGImage?
 
-        // 两级流水线:方差落在模糊带,才值得花 768px 解码 + aesthetics 推理去
-        // 分辨"真糊"与"景深虚化/干净背景";两端明确的直接定性
-        var aesthetics: Double = -1
-        var isUtility = false
-        if blur >= blurBandLow, blur <= blurBandHigh, !Task.isCancelled {
-            (aesthetics, isUtility) = await aestheticsAnalysis(for: item.asset)
+        if item.needsBlurAndFace {
+            guard let sampled = requestThumbnail(for: item.asset, dimension: thumbnailDimension) else {
+                return QualityData(
+                    localIdentifier: id,
+                    blurScore: -1,
+                    faceQuality: -1,
+                    aestheticsScore: -1,
+                    isUtility: false,
+                    hasBarcode: false,
+                    isScreenshot: false,
+                    creationDate: item.creationDate,
+                    analysisVersion: currentAnalysisVersion
+                )
+            }
+            smallImage = sampled
+            blur = laplacianVariance(sampled.cgImage)
+            face = faceCaptureQuality(sampled.cgImage, orientation: sampled.orientation)
+        }
+
+        guard !Task.isCancelled else { return cancelledResult() }
+
+        var aesthetics = item.cachedAesthetics
+        var isUtility = item.cachedIsUtility
+        var hasBarcode = item.cachedHasBarcode
+
+        // 仅解码一次高清图，优先保证条码识别清晰度，同时复用给全量非截图 isUtility 判定
+        if item.needsAesthetics || item.needsBarcode {
+            let sampledHighRes: SampledCGImage?
+            if item.needsBarcode {
+                sampledHighRes = requestBarcodeImage(for: item.asset)
+                    ?? requestThumbnail(for: item.asset, dimension: aestheticsDimension)
+                    ?? smallImage
+            } else {
+                sampledHighRes = requestThumbnail(for: item.asset, dimension: aestheticsDimension) ?? smallImage
+            }
+
+            if let sampledHighRes {
+                if item.needsAesthetics {
+                    (aesthetics, isUtility) = await aestheticsAnalysis(
+                        on: sampledHighRes.cgImage,
+                        orientation: sampledHighRes.orientation
+                    )
+                }
+                if item.needsBarcode, !Task.isCancelled {
+                    hasBarcode = await detectQualifyingBarcode(
+                        in: sampledHighRes.cgImage,
+                        orientation: sampledHighRes.orientation,
+                        isScreenshot: false,
+                        isUtility: isUtility
+                    )
+                }
+            }
         }
 
         return QualityData(
@@ -417,29 +627,84 @@ final class PhotoQualityAnalyzer {
             blurScore: blur,
             faceQuality: face,
             aestheticsScore: aesthetics,
-            isUtility: isUtility
+            isUtility: isUtility,
+            hasBarcode: hasBarcode,
+            isScreenshot: false,
+            creationDate: item.creationDate,
+            analysisVersion: currentAnalysisVersion
         )
     }
 
-    /// Requests a small thumbnail strictly from local storage (no iCloud upload).
-    nonisolated private static func requestThumbnail(for asset: PHAsset, dimension: Int) -> CGImage? {
-        let options = PHImageRequestOptions()
-        options.resizeMode = .fast
-        options.deliveryMode = .fastFormat
-        options.isNetworkAccessAllowed = false
-        options.isSynchronous = true
+    /// Requests a crisp local image sized for barcode decoding (short edge <= 1440, long edge <= 4096),
+    /// using .highQualityFormat (never .fastFormat degraded thumbs) and strictly no iCloud download.
+    nonisolated private static func requestBarcodeImage(for asset: PHAsset) -> SampledCGImage? {
+        let w = CGFloat(asset.pixelWidth)
+        let h = CGFloat(asset.pixelHeight)
+        let targetSize: CGSize
+        if w > 0, h > 0 {
+            let shortSide = min(w, h)
+            let longSide = max(w, h)
+            let shortScale = shortSide > barcodeShortEdgeCap ? (barcodeShortEdgeCap / shortSide) : 1.0
+            let longScale = longSide > barcodeLongEdgeCap ? (barcodeLongEdgeCap / longSide) : 1.0
+            let scale = min(shortScale, longScale)
+            targetSize = CGSize(width: max(1, (w * scale).rounded()), height: max(1, (h * scale).rounded()))
+        } else {
+            targetSize = CGSize(width: barcodeShortEdgeCap, height: barcodeShortEdgeCap)
+        }
+        return requestLocalImage(for: asset, targetSize: targetSize, deliveryMode: .highQualityFormat)
+    }
 
+    /// Requests a small thumbnail strictly from local storage (no iCloud download).
+    nonisolated private static func requestThumbnail(for asset: PHAsset, dimension: Int) -> SampledCGImage? {
         let dim = CGFloat(dimension)
-        var result: CGImage?
-        PHImageManager.default().requestImage(
+        return requestLocalImage(
             for: asset,
             targetSize: CGSize(width: dim, height: dim),
-            contentMode: .aspectFit,
-            options: options
-        ) { image, _ in
-            result = image?.cgImage
+            deliveryMode: .fastFormat
+        )
+    }
+
+    nonisolated private static func requestLocalImage(
+        for asset: PHAsset,
+        targetSize: CGSize,
+        deliveryMode: PHImageRequestOptionsDeliveryMode
+    ) -> SampledCGImage? {
+        autoreleasepool {
+            let options = PHImageRequestOptions()
+            options.resizeMode = .fast
+            options.deliveryMode = deliveryMode
+            options.isNetworkAccessAllowed = false
+            options.isSynchronous = true
+
+            var result: SampledCGImage?
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: targetSize,
+                contentMode: .aspectFit,
+                options: options
+            ) { image, _ in
+                guard let image, let cgImage = image.cgImage else { return }
+                result = SampledCGImage(
+                    cgImage: cgImage,
+                    orientation: cgImagePropertyOrientation(from: image.imageOrientation)
+                )
+            }
+            return result
         }
-        return result
+    }
+
+    nonisolated private static func cgImagePropertyOrientation(from uiOrientation: UIImage.Orientation) -> CGImagePropertyOrientation {
+        switch uiOrientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
     }
 
     /// Laplacian variance — standard image sharpness metric.
@@ -489,14 +754,14 @@ final class PhotoQualityAnalyzer {
 
     /// Worst (lowest) face capture quality among detected faces.
     /// Returns -1 when no face is found — such photos are never flagged as poor-face.
-    nonisolated private static func faceCaptureQuality(_ cgImage: CGImage) -> Double {
+    nonisolated private static func faceCaptureQuality(_ cgImage: CGImage, orientation: CGImagePropertyOrientation) -> Double {
         let request = VNDetectFaceCaptureQualityRequest()
         #if targetEnvironment(simulator)
         if let cpu = MLComputeDevice.allComputeDevices.first(where: { if case .cpu = $0 { return true }; return false }) {
             request.setComputeDevice(cpu, for: .main)
         }
         #endif
-        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
             try handler.perform([request])
         } catch {
@@ -511,19 +776,51 @@ final class PhotoQualityAnalyzer {
         return Double(qualities.min() ?? -1)
     }
 
-    /// Vision aesthetics (iOS 18+, new Swift API only — no legacy VN* class):
-    /// overallScore 0~1 plus utility detection (photos of screenshots /
-    /// receipts / documents). Runs on a larger thumbnail than the Laplacian
-    /// pass because the score needs real detail. Returns -1 on failure — such
-    /// photos simply keep their Laplacian verdict.
-    nonisolated private static func aestheticsAnalysis(for asset: PHAsset) async -> (score: Double, isUtility: Bool) {
-        guard !Task.isCancelled else { return (-1, false) }
-        guard let cgImage = requestThumbnail(for: asset, dimension: aestheticsDimension) else {
-            return (-1, false)
+    /// Detects QR codes and barcodes using iOS 18 DetectBarcodesRequest (revision4).
+    /// Screenshots and utility images pass at any size; regular photos require max side >= 5% or area >= 0.25%.
+    nonisolated private static func detectQualifyingBarcode(
+        in cgImage: CGImage,
+        orientation: CGImagePropertyOrientation,
+        isScreenshot: Bool,
+        isUtility: Bool
+    ) async -> Bool {
+        var request = DetectBarcodesRequest()
+        request.coalescesCompositeSymbologies = true
+        #if targetEnvironment(simulator)
+        if let cpu = MLComputeDevice.allComputeDevices.first(where: { if case .cpu = $0 { return true }; return false }) {
+            request.setComputeDevice(cpu, for: .main)
+        }
+        #endif
+
+        let observations: [BarcodeObservation]
+        do {
+            observations = try await request.perform(on: cgImage, orientation: orientation)
+        } catch {
+            return false
         }
 
+        guard !observations.isEmpty else { return false }
+
+        return observations.contains { obs in
+            guard obs.payloadString != nil || obs.confidence >= 0.5 else { return false }
+            if isScreenshot || isUtility { return true }
+            let box = obs.boundingBox
+            let maxSide = max(box.width, box.height)
+            let area = box.width * box.height
+            return maxSide >= barcodeMinMaxSideRatio || area >= barcodeMinAreaRatio
+        }
+    }
+
+    /// Vision aesthetics (iOS 18+, new Swift API only — no legacy VN* class):
+    /// overallScore plus utility detection (photos of receipts / documents / whiteboards).
+    nonisolated private static func aestheticsAnalysis(
+        on cgImage: CGImage,
+        orientation: CGImagePropertyOrientation
+    ) async -> (score: Double, isUtility: Bool) {
+        guard !Task.isCancelled else { return (-1, false) }
+
         do {
-            let observation = try await CalculateImageAestheticsScoresRequest().perform(on: cgImage)
+            let observation = try await CalculateImageAestheticsScoresRequest().perform(on: cgImage, orientation: orientation)
             return (Double(observation.overallScore), observation.isUtility)
         } catch {
             return (-1, false)
@@ -552,12 +849,13 @@ final class PhotoQualityAnalyzer {
         let aesthetics = data.map(\.aestheticsScore).filter { $0 >= 0 }
         let bandCount = blurs.filter { $0 >= blurBandLow && $0 <= blurBandHigh }.count
         let utilityCount = data.filter(\.isUtility).count
+        let barcodeCount = data.filter(\.hasBarcode).count
 
         print("PhotoQuality distribution: n=\(data.count) "
             + "blur[\(percentiles(blurs, format: "%.0f"))] "
             + "band=\(bandCount)(\(Int(Double(bandCount) / Double(max(blurs.count, 1)) * 100))%) "
             + "aesthetics n=\(aesthetics.count) [\(percentiles(aesthetics, format: "%.3f"))] "
-            + "utility=\(utilityCount)")
+            + "utility=\(utilityCount) barcode=\(barcodeCount)")
     }
     #endif
 }

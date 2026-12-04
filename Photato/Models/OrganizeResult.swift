@@ -7,12 +7,14 @@ enum OrganizeCategory: String, CaseIterable, Identifiable, Sendable {
     case similar
     case duplicates
     case screenshots
-    case livePhotos
-    case videos
+    case largeVideos
+    case screenRecordings
     case lowQuality
     case largeFiles
     case blurry
     case poorFace
+    case qrCodes
+    case documents
 
     var id: String { rawValue }
 
@@ -24,18 +26,22 @@ enum OrganizeCategory: String, CaseIterable, Identifiable, Sendable {
             return String(localized: "Similar")
         case .screenshots:
             return String(localized: "Screenshots")
-        case .livePhotos:
-            return String(localized: "Live Photos")
-        case .videos:
-            return String(localized: "Videos")
+        case .largeVideos:
+            return String(localized: "Large Videos")
+        case .screenRecordings:
+            return String(localized: "Screen Recordings")
         case .lowQuality:
             return String(localized: "Low Quality")
         case .largeFiles:
-            return String(localized: "Large Files")
+            return String(localized: "Large Photos")
         case .blurry:
             return String(localized: "Blurry")
         case .poorFace:
             return String(localized: "Blurry Faces")
+        case .qrCodes:
+            return String(localized: "QR & Barcodes")
+        case .documents:
+            return String(localized: "Documents")
         }
     }
 
@@ -47,10 +53,10 @@ enum OrganizeCategory: String, CaseIterable, Identifiable, Sendable {
             return "app.background.dotted"
         case .screenshots:
             return "camera.viewfinder"
-        case .livePhotos:
-            return "livephoto"
-        case .videos:
+        case .largeVideos:
             return "video"
+        case .screenRecordings:
+            return "record.circle"
         case .lowQuality:
             return "exclamationmark.triangle"
         case .largeFiles:
@@ -59,6 +65,31 @@ enum OrganizeCategory: String, CaseIterable, Identifiable, Sendable {
             return "water.waves"
         case .poorFace:
             return "face.dashed"
+        case .qrCodes:
+            return "qrcode"
+        case .documents:
+            return "doc.text"
+        }
+    }
+}
+
+// MARK: - Video Sort Order
+
+enum VideoSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case size
+    case duration
+    case date
+
+    var id: String { rawValue }
+
+    var localizedText: String {
+        switch self {
+        case .size:
+            return String(localized: "By Size")
+        case .duration:
+            return String(localized: "By Duration")
+        case .date:
+            return String(localized: "By Date")
         }
     }
 }
@@ -129,19 +160,24 @@ struct OrganizeCacheSummary: Codable {
     let timestamp: Date
     let totalPhotoCount: Int
     let screenshotIds: [String]
-    let livePhotoIds: [String]
-    let videoIds: [String]
     let largeFileIds: [String]
     let largeFileTotalSize: Int64
+    let largeVideoIds: [String]
+    let largeVideoTotalSize: Int64
+    let screenRecordingIds: [String]
+    let screenRecordingTotalSize: Int64
     let lowQualityIds: [String]
     let similarGroups: [OrganizeCacheGroupItem]
     let duplicateGroups: [OrganizeCacheGroupItem]
     let blurryIds: [String]
     let poorFaceIds: [String]
+    let qrCodeIds: [String]
+    let documentIds: [String]
     let hasCompletedFullScan: Bool?
+    var categorySizes: [String: Int64]? = nil
 
-    // v10: blurry 分组接入 aesthetics 两级判定,旧 blurryIds 口径作废,强制重建
-    static let currentVersion = 10
+    // v13: 新增 largeVideos 与 screenRecordings 分组，原 largeFiles 更名为超大图片
+    static let currentVersion = 13
     static let fileName = "OrganizeCache.json"
 }
 

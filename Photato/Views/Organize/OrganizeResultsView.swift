@@ -24,6 +24,8 @@ struct OrganizeResultsView: View {
     @State private var photoIndexMap: [String: Int] = [:]
     @State private var sizeCalculationTask: Task<Void, Never>? = nil
     @State private var rebuildTask: Task<Void, Never>? = nil
+    @State private var videoSortOrder: VideoSortOrder = .size
+    @State private var isResortingVideos = false
 
     // 详情页（大图浏览：复用共享组件 FullscreenPhotoBrowser）
     @State private var isFullscreenMode = false
@@ -53,8 +55,22 @@ struct OrganizeResultsView: View {
         category == .similar || category == .duplicates
     }
 
+    private var isVideoCategory: Bool {
+        category == .largeVideos || category == .screenRecordings
+    }
+
+    private var isGlobalFlatMode: Bool {
+        isVideoCategory && videoSortOrder != .date
+    }
+
     private var subtitleText: String {
         let count = organizeManager.stat(for: category)
+        if isVideoCategory {
+            if categorySizeText.isEmpty {
+                return String(localized: "\(count) Videos")
+            }
+            return String(localized: "Total \(count) videos, \(categorySizeText)")
+        }
         if categorySizeText.isEmpty {
             return String(localized: "\(count) Photos")
         }
@@ -154,18 +170,43 @@ struct OrganizeResultsView: View {
                 }
             }
 
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    toggleSelectAll()
-                } label: {
-                    Text(selectionManager.count == allPhotos.count && !allPhotos.isEmpty
-                         ? String(localized: "Deselect All")
-                         : String(localized: "Select All"))
-                        .font(.system(size: 15))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+            if isVideoCategory {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        ForEach(VideoSortOrder.allCases) { order in
+                            Button {
+                                guard videoSortOrder != order else { return }
+                                videoSortOrder = order
+                            } label: {
+                                if videoSortOrder == order {
+                                    Label(order.localizedText, systemImage: "checkmark")
+                                } else {
+                                    Text(order.localizedText)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 17, weight: .medium, design: .rounded))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(allPhotos.isEmpty || isResortingVideos)
                 }
-                .disabled(allPhotos.isEmpty)
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        toggleSelectAll()
+                    } label: {
+                        Text(selectionManager.count == allPhotos.count && !allPhotos.isEmpty
+                             ? String(localized: "Deselect All")
+                             : String(localized: "Select All"))
+                            .font(.system(size: 15))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(allPhotos.isEmpty)
+                }
             }
         }
         .navigationTitle(category.localizedText)
@@ -178,6 +219,9 @@ struct OrganizeResultsView: View {
             fullscreenBrowserDestination
         }
         .onAppear {
+            if isVideoCategory {
+                videoSortOrder = organizeManager.videoSortOrder(for: category)
+            }
             if dateSections.isEmpty {
                 rebuildDateSections()
             }
@@ -190,6 +234,16 @@ struct OrganizeResultsView: View {
             }
             Task(priority: .utility) {
                 await calculateCategorySize()
+            }
+        }
+        .onChange(of: videoSortOrder) { _, newOrder in
+            guard isVideoCategory, organizeManager.videoSortOrder(for: category) != newOrder else { return }
+            selectionManager.clearSelection()
+            Task {
+                isResortingVideos = true
+                await organizeManager.resortVideos(for: category, by: newOrder)
+                rebuildDateSections()
+                isResortingVideos = false
             }
         }
         .onDisappear {
@@ -299,8 +353,9 @@ struct OrganizeResultsView: View {
     private var flatBody: some View {
         ScrollView {
             subtitleView
-            if dateSections.isEmpty && allPhotos.isEmpty {
-                if organizeManager.isCategoryAnalyzing(category) || organizeManager.isLoadingPhotos(for: category) || !organizeManager.isCategoryLoaded(category) {
+            let isEmptyContent = (isGlobalFlatMode ? displayedPhotos.isEmpty : dateSections.isEmpty) && allPhotos.isEmpty
+            if isResortingVideos || isEmptyContent {
+                if isResortingVideos || organizeManager.isCategoryAnalyzing(category) || organizeManager.isLoadingPhotos(for: category) || !organizeManager.isCategoryLoaded(category) {
                     VStack(spacing: 12) {
                         ProgressView()
                             .controlSize(.regular)
@@ -316,8 +371,16 @@ struct OrganizeResultsView: View {
                 }
             } else {
                 LazyVStack(alignment: .leading, spacing: 28) {
-                    ForEach(dateSections) { section in
-                        dateSectionView(section)
+                    if isGlobalFlatMode {
+                        LazyVGrid(columns: gridColumns, spacing: 6) {
+                            ForEach(displayedPhotos) { photo in
+                                organizePhotoCell(photo)
+                            }
+                        }
+                    } else {
+                        ForEach(dateSections) { section in
+                            dateSectionView(section)
+                        }
                     }
                     // 图库页同款：滚动到尾部继续分页加载
                     if organizeManager.hasMorePhotos(for: category) {
@@ -418,15 +481,34 @@ struct OrganizeResultsView: View {
         }
     }
 
-    /// 分类单元格（1:1）：点图片进详情页，点右上勾选区切换选中，超大图片右下角显示文件大小，滑动动态预热
+    private var showsDurationBadge: Bool {
+        isVideoCategory ? (videoSortOrder != .size) : true
+    }
+
+    private var showsFileSizeBadge: Bool {
+        switch category {
+        case .largeFiles:
+            return true
+        case .largeVideos, .screenRecordings:
+            return videoSortOrder == .size
+        default:
+            return false
+        }
+    }
+
+    private var fileSizeBadgeAlignment: Alignment {
+        .bottomTrailing
+    }
+
+    /// 分类单元格（1:1）：点图片进详情页，点右上勾选区切换选中，滑动动态预热
     private func organizePhotoCell(_ photo: PhotoAsset) -> some View {
-        PhotoCell(photo: photo, usesSquareRatio: true)
+        PhotoCell(photo: photo, usesSquareRatio: true, showMediaBadge: showsDurationBadge)
             .matchedTransitionSource(id: photo.id, in: photoTransitionNamespace) { source in
                 source.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
-            .overlay(alignment: .bottomTrailing) {
-                if category == .largeFiles {
-                    FileSizeBadge(asset: photo.asset)
+            .overlay(alignment: fileSizeBadgeAlignment) {
+                if showsFileSizeBadge {
+                    FileSizeBadge(asset: photo.asset, showVideoIcon: isVideoCategory)
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -490,10 +572,28 @@ struct OrganizeResultsView: View {
 
     // MARK: - 日期分节构建
 
+    /// 同步缓存扁平列表与全局索引表，驱动 O(1) 预热与极速全选
+    private func syncFlatCache(_ flat: [PhotoAsset]) {
+        cachedAllPhotos = flat
+        var indexMap: [String: Int] = [:]
+        indexMap.reserveCapacity(flat.count)
+        for (idx, p) in flat.enumerated() {
+            indexMap[p.id] = idx
+        }
+        photoIndexMap = indexMap
+    }
+
     /// 相似/重复：按拍摄日期归类聚合分节（日期倒序，不带组标号）；
     /// 平铺分类：全部照片按拍摄年月归类分节（日期倒序）
     private func rebuildDateSections() {
         rebuildTask?.cancel()
+
+        if isGlobalFlatMode {
+            dateSections = []
+            syncFlatCache(displayedPhotos)
+            return
+        }
+
         var newSections = Self.buildDateSections(
             category: category,
             groups: displayedGroups,
@@ -508,22 +608,8 @@ struct OrganizeResultsView: View {
         }
         dateSections = newSections
 
-        // 同步缓存扁平列表与全局索引表，驱动 O(1) 预热与极速全选
-        let flat: [PhotoAsset]
-        if isGroupedMode {
-            flat = newSections.flatMap { $0.photos }
-        } else {
-            flat = displayedPhotos
-        }
-        cachedAllPhotos = flat
-
-        var indexMap: [String: Int] = [:]
-        indexMap.reserveCapacity(flat.count)
-        for (idx, p) in flat.enumerated() {
-            indexMap[p.id] = idx
-        }
-        photoIndexMap = indexMap
-
+        let flat = isGroupedMode ? newSections.flatMap { $0.photos } : displayedPhotos
+        syncFlatCache(flat)
         computeSectionSizes()
     }
 
@@ -554,6 +640,11 @@ struct OrganizeResultsView: View {
     private func removeDeletedPhotos(ids: Set<String>) {
         guard !ids.isEmpty else { return }
 
+        if isGlobalFlatMode {
+            syncFlatCache(displayedPhotos)
+            return
+        }
+
         if isGroupedMode {
             var updatedSections: [DateSection] = []
             updatedSections.reserveCapacity(dateSections.count)
@@ -575,7 +666,7 @@ struct OrganizeResultsView: View {
                 }
             }
             dateSections = updatedSections
-            cachedAllPhotos = updatedSections.flatMap { $0.photos }
+            syncFlatCache(updatedSections.flatMap { $0.photos })
         } else {
             var updatedSections: [DateSection] = []
             updatedSections.reserveCapacity(dateSections.count)
@@ -596,15 +687,8 @@ struct OrganizeResultsView: View {
                 }
             }
             dateSections = updatedSections
-            cachedAllPhotos = displayedPhotos
+            syncFlatCache(displayedPhotos)
         }
-
-        var map: [String: Int] = [:]
-        map.reserveCapacity(cachedAllPhotos.count)
-        for (i, p) in cachedAllPhotos.enumerated() {
-            map[p.id] = i
-        }
-        photoIndexMap = map
 
         computeSectionSizes()
     }
@@ -1000,29 +1084,48 @@ private struct DateSection: Identifiable {
 
 private struct FileSizeBadge: View {
     let asset: PHAsset
+    var showVideoIcon: Bool = false
     @State private var sizeText: String = ""
 
-    init(asset: PHAsset) {
+    init(asset: PHAsset, showVideoIcon: Bool = false) {
         self.asset = asset
+        self.showVideoIcon = showVideoIcon
         if let cached = PHAssetSizeHelper.getCachedSize(for: asset), cached > 0 {
             _sizeText = State(initialValue: ByteFormatter.format(cached))
         }
     }
 
     var body: some View {
-        Group {
+        ZStack {
             if !sizeText.isEmpty {
-                Text(sizeText)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2.5)
-                    .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .padding(6)
+                HStack(spacing: 3) {
+                    if showVideoIcon {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10, design: .rounded))
+                    }
+                    Text(sizeText)
+                        .font(.system(size: showVideoIcon ? 12 : 11, weight: .semibold, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, showVideoIcon ? 6 : 5)
+                .padding(.vertical, showVideoIcon ? 4 : 2.5)
+                .background(
+                    Color.black.opacity(0.7),
+                    in: RoundedRectangle(cornerRadius: showVideoIcon ? 8 : 6, style: .continuous)
+                )
+                .padding(6)
+            } else {
+                // 使用占位透明视图保证 SwiftUI 真正挂载该节点，避免 Group 空分支时 .task 不触发
+                Color.clear
+                    .frame(width: 1, height: 1)
             }
         }
-        .task {
-            guard sizeText.isEmpty else { return }
+        .allowsHitTesting(false)
+        .task(id: asset.localIdentifier) {
+            if let cached = PHAssetSizeHelper.getCachedSize(for: asset), cached > 0 {
+                sizeText = ByteFormatter.format(cached)
+                return
+            }
             let size = await PHAssetSizeHelper.getAssetSize(asset)
             if size > 0 {
                 sizeText = ByteFormatter.format(size)

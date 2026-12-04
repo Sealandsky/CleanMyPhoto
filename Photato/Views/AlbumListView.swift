@@ -6,11 +6,8 @@ struct AlbumListView: View {
     @ObservedObject var albumManager: AlbumManager
     @ObservedObject var onThisDayManager: OnThisDayManager
     @ObservedObject var timelineArchiveManager: TimelineArchiveManager
-    var organizeManager: PhotoOrganizeManager? = nil
     var onAlbumSelect: ((AlbumModel) -> Void)? = nil
     var onYearGroupSelect: ((OnThisDayYearGroup) -> Void)? = nil
-    var onCategorySelect: ((OrganizeCategory) -> Void)? = nil
-    var onAllPhotosSelect: (() -> Void)? = nil
     var onMonthArchiveSelect: ((TimelineMonthItem) -> Void)? = nil
     var onAllYearsSelect: (() -> Void)? = nil
     var onMyAlbumsList: (() -> Void)? = nil
@@ -30,9 +27,11 @@ struct AlbumListView: View {
                 VStack(spacing: 0) {
                     albumsSectionHeader
 
-                    // 相簿横滑列表（首位常驻「所有照片」卡片）
+                    // 相簿横滑列表
                     if !albumManager.hasLoadedOnce || albumManager.isLoadingAlbums {
                         skeletonRow
+                    } else if albumManager.albums.isEmpty {
+                        emptyAlbumsView
                     } else {
                         albumsScrollRow
                     }
@@ -48,11 +47,9 @@ struct AlbumListView: View {
                         onAllYearsSelect?()
                     }
                 )
-
-                // 5. 媒体类型板块（从清理页迁移至此）
-                mediaTypesSection
             }
             .padding(.top, 10)
+            .padding(.bottom, 24)
         }
         .background(Color.pageBackground)
         .scrollIndicators(.hidden)  // 隐藏滚动条
@@ -61,12 +58,7 @@ struct AlbumListView: View {
             async let refreshAlbums: () = albumManager.fetchUserAlbums()
             async let refreshOnThisDay: () = onThisDayManager.fetchOnThisDay(forceRefresh: true)
             async let refreshTimeline: () = timelineArchiveManager.loadTimeline(forceRefresh: true)
-            async let refreshOrganize: () = {
-                if let organizeManager {
-                    await organizeManager.quickAnalysis()
-                }
-            }()
-            _ = await (refreshAlbums, refreshOnThisDay, refreshTimeline, refreshOrganize)
+            _ = await (refreshAlbums, refreshOnThisDay, refreshTimeline)
         }
     }
 
@@ -101,19 +93,10 @@ struct AlbumListView: View {
         .padding(.bottom, 0)
     }
 
-    // MARK: - Albums Horizontal Scroll Row (首位常驻「所有照片」卡片)
+    // MARK: - Albums Horizontal Scroll Row
     private var albumsScrollRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 16) {
-                // 1. 首位固定卡片：「所有照片」
-                AllPhotosCardView(
-                    totalCount: albumManager.photoManager.totalPhotoCount
-                ) {
-                    onAllPhotosSelect?()
-                }
-                .frame(width: 140, height: 152)
-
-                // 2. 其余用户相册
                 ForEach(albumManager.albums) { album in
                     // 堆叠相簿卡片：最多 3 张封面堆叠 + 名称/数量
                     AlbumStackCell(album: album)
@@ -130,107 +113,10 @@ struct AlbumListView: View {
         }
     }
 
-    // MARK: - 媒体类型板块
-    private var mediaTypesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // 模块大标题：统一 20pt 半粗圆体
-            Text(String(localized: "Media Types"))
-                .font(.system(.title3, design: .rounded).weight(.semibold))
-                .foregroundColor(.primary)
-                .padding(.horizontal, 4)
-                .padding(.top, 16)
-
-            // 纯白浮空分组列表卡
-            VStack(spacing: 0) {
-                mediaTypeRow(
-                    category: .videos,
-                    title: String(localized: "Videos"),
-                    icon: "video.fill",
-                    color: Color(red: 0.38, green: 0.38, blue: 0.94),
-                    count: organizeManager?.stat(for: .videos) ?? 0
-                )
-
-                Divider()
-                    .padding(.leading, 54)
-
-                mediaTypeRow(
-                    category: .livePhotos,
-                    title: String(localized: "Live Photos"),
-                    icon: "livephoto",
-                    color: Color(red: 0.96, green: 0.28, blue: 0.58),
-                    count: organizeManager?.stat(for: .livePhotos) ?? 0
-                )
-
-                Divider()
-                    .padding(.leading, 54)
-
-                mediaTypeRow(
-                    category: .screenshots,
-                    title: String(localized: "Screenshots"),
-                    icon: "camera.viewfinder",
-                    color: Color(red: 0.04, green: 0.72, blue: 0.82),
-                    count: organizeManager?.stat(for: .screenshots) ?? 0
-                )
-            }
-            .background(Color.cardBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
-        }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 28)
-    }
-
-    // 单行列表项组件
-    private func mediaTypeRow(
-        category: OrganizeCategory,
-        title: String,
-        icon: String,
-        color: Color,
-        count: Int
-    ) -> some View {
-        Button {
-            onCategorySelect?(category)
-        } label: {
-            HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
-                    .foregroundColor(color)
-                    .frame(width: 24, height: 24, alignment: .center)
-
-                Text(title)
-                    .font(.system(size: 17, weight: .regular, design: .rounded))
-                    .foregroundColor(.primary)
-
-                Spacer()
-
-                HStack(spacing: 6) {
-                    Text(count.formatted())
-                        .font(.system(size: 15, weight: .regular, design: .rounded))
-                        .foregroundColor(.secondary)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundColor(Color(uiColor: .tertiaryLabel))
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 54)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
     // MARK: - Skeleton Horizontal Row
     private var skeletonRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 16) {
-                AllPhotosCardView(
-                    totalCount: albumManager.photoManager.totalPhotoCount
-                ) {
-                    onAllPhotosSelect?()
-                }
-                .frame(width: 140, height: 152)
-
                 ForEach(0..<3, id: \.self) { _ in
                     AlbumCellSkeleton()
                         .frame(width: 140, height: 152)
@@ -244,22 +130,41 @@ struct AlbumListView: View {
     }
 
     private var emptyAlbumsView: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "photo.on.rectangle.angled")
-                .font(.system(size: 60, design: .rounded))
-                .foregroundColor(.gray)
+        Button {
+            onMyAlbumsList?()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 24, weight: .medium, design: .rounded))
+                    .foregroundColor(.accentColor)
 
-            Text(String(localized: "No Albums Found"))
-                .font(.system(.title2, design: .rounded))
-                .fontWeight(.semibold)
-                .foregroundColor(.primary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(String(localized: "No Albums Found"))
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .foregroundColor(.primary)
 
-            Text(String(localized: "You haven't created any albums yet."))
-                .font(.system(.body, design: .rounded))
-                .foregroundColor(.secondary)
+                    Text(String(localized: "You haven't created any albums yet."))
+                        .font(.system(size: 13, design: .rounded))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundColor(Color(.tertiaryLabel))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 18)
+            .background(Color.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 60)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 20)
     }
 }
 
@@ -298,7 +203,6 @@ struct AlbumCellSkeleton: View {
     AlbumListView(
         albumManager: AlbumManager(photoManager: PhotoManager()),
         onThisDayManager: OnThisDayManager(),
-        timelineArchiveManager: TimelineArchiveManager(),
-        organizeManager: PhotoOrganizeManager()
+        timelineArchiveManager: TimelineArchiveManager()
     )
 }

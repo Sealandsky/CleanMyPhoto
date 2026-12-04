@@ -10,6 +10,7 @@ final class PhotoOrganizeManager {
     var currentStep: String = ""
     var scanResults: [OrganizeCategory: [OrganizeScanGroup]] = [:]
     var categoryStats: [OrganizeCategory: Int] = [:]
+    var categoryTotalSizes: [OrganizeCategory: Int64] = [:]
     var totalPhotoCount: Int = 0
     var categoryPageStates: [OrganizeCategory: OrganizeCategoryPageState] = [:]
     var hasLoadedInitialData = false
@@ -21,6 +22,13 @@ final class PhotoOrganizeManager {
     let qualityAnalyzer = PhotoQualityAnalyzer()
 
     private var analysisTask: Task<Void, Never>?
+    private var activeStaging: StagedScanBuffer?
+
+    private struct StagedScanBuffer {
+        var results: [OrganizeCategory: [OrganizeScanGroup]] = [:]
+        var stats: [OrganizeCategory: Int] = [:]
+        var totalSizes: [OrganizeCategory: Int64] = [:]
+    }
     @ObservationIgnored
     private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
 
@@ -51,15 +59,67 @@ final class PhotoOrganizeManager {
         categoryStats[category] ?? 0
     }
 
+    func totalSize(for category: OrganizeCategory) -> Int64? {
+        categoryTotalSizes[category]
+    }
+
+    /// 提取指定分类前 N 张代表性照片的 localIdentifier，用于首页英雄卡片拼贴预览
+    func previewIdentifiers(
+        for category: OrganizeCategory,
+        excluding excludedIDs: Set<String> = [],
+        limit: Int = 3
+    ) -> [String] {
+        guard limit > 0, let groups = scanResults[category], !groups.isEmpty else { return [] }
+        let requiresGroupPair = (category == .similar || category == .duplicates)
+
+        var selected: [String] = []
+        var seen = Set<String>()
+        for group in groups {
+            let activeIDs = excludedIDs.isEmpty
+                ? group.localIdentifiers
+                : group.localIdentifiers.filter { !excludedIDs.contains($0) }
+            if requiresGroupPair && activeIDs.count < 2 { continue }
+
+            // 重复照片仅取第一组内的 2~3 张，保证拼贴直观体现重复效果
+            if category == .duplicates {
+                return Array(activeIDs.prefix(limit))
+            }
+
+            for id in activeIDs where seen.insert(id).inserted {
+                selected.append(id)
+                if selected.count >= limit { return selected }
+            }
+        }
+        return selected
+    }
+
     /// 功能类型：清理功能分类，计入可清理照片统计（与清理页口径一致）
     static let functionCategories: [OrganizeCategory] = [
         .similar,
         .duplicates,
         .largeFiles,
-        .lowQuality,
+        .largeVideos,
+        .screenRecordings,
         .blurry,
-        .poorFace
+        .poorFace,
+        .lowQuality
     ]
+
+    /// 内容分类 / 实用工具：单独归档展示，不计入可清理照片（junkCount）统计
+    static let utilityCategories: [OrganizeCategory] = [
+        .qrCodes,
+        .documents,
+        .screenshots
+    ]
+
+    /// 需要全量深度扫描后才展示结果的分类（.screenshots 由 quickAnalysis 元数据快扫即出，不阻塞）
+    static let fullScanCategories: Set<OrganizeCategory> = Set(functionCategories + [.qrCodes, .documents])
+
+    var videoSortOrders: [OrganizeCategory: VideoSortOrder] = [:]
+
+    func videoSortOrder(for category: OrganizeCategory) -> VideoSortOrder {
+        videoSortOrders[category] ?? .size
+    }
 
     /// 可清理照片总数：功能分类去重后的唯一照片数
     var cleanablePhotoCount: Int {
@@ -104,6 +164,13 @@ final class PhotoOrganizeManager {
 
         // 1. Try instant JSON cache load (no Core Data, no computation)
         if loadCacheSummary() {
+            let missingSizeCategories = OrganizeCategory.allCases.filter {
+                stat(for: $0) > 0 && categoryTotalSizes[$0] == nil
+            }
+            if !missingSizeCategories.isEmpty {
+                await updateCategoryTotalSizes(for: missingSizeCategories)
+                saveCacheSummary(totalPhotoCount: totalPhotoCount, isFullScan: hasCompletedFullScan)
+            }
             return
         }
 
@@ -114,6 +181,10 @@ final class PhotoOrganizeManager {
             if let lg = similarityManager.largeFileGroup() {
                 scanResults[.largeFiles] = [lg]
                 categoryStats[.largeFiles] = lg.localIdentifiers.count
+            }
+            if let lv = similarityManager.largeVideoGroup() {
+                scanResults[.largeVideos] = [lv]
+                categoryStats[.largeVideos] = lv.localIdentifiers.count
             }
             if let lq = similarityManager.lowQualityGroup() {
                 scanResults[.lowQuality] = [lq]
@@ -128,19 +199,21 @@ final class PhotoOrganizeManager {
                 scanResults[.duplicates] = duplicates
                 categoryStats[.duplicates] = duplicates.reduce(0) { $0 + $1.localIdentifiers.count }
             }
-            if let bl = qualityAnalyzer.blurryGroup() {
-                scanResults[.blurry] = [bl]
-                categoryStats[.blurry] = bl.localIdentifiers.count
-            }
-            if let pf = qualityAnalyzer.poorFaceGroup() {
-                scanResults[.poorFace] = [pf]
-                categoryStats[.poorFace] = pf.localIdentifiers.count
-            }
+        }
+        if qualityAnalyzer.hasCachedData {
+            applyQualityGroups()
         }
 
         let fetchResult = fetchSystemPHAssets()
         totalPhotoCount = fetchResult.count
         await scanMetadataCategories(from: fetchResult)
+
+        let missingSizeCategories = OrganizeCategory.allCases.filter {
+            stat(for: $0) > 0 && categoryTotalSizes[$0] == nil
+        }
+        if !missingSizeCategories.isEmpty {
+            await updateCategoryTotalSizes(for: missingSizeCategories)
+        }
 
         // Save cache for next launch
         if totalGroupCount > 0 {
@@ -171,9 +244,9 @@ final class PhotoOrganizeManager {
             }
 
             loadFlatCategoryFromCache(.screenshots, ids: summary.screenshotIds)
-            loadFlatCategoryFromCache(.livePhotos, ids: summary.livePhotoIds)
-            loadFlatCategoryFromCache(.videos, ids: summary.videoIds)
             loadFlatCategoryFromCache(.largeFiles, ids: summary.largeFileIds, potentialSpaceSaved: summary.largeFileTotalSize)
+            loadFlatCategoryFromCache(.largeVideos, ids: summary.largeVideoIds, potentialSpaceSaved: summary.largeVideoTotalSize)
+            loadFlatCategoryFromCache(.screenRecordings, ids: summary.screenRecordingIds, potentialSpaceSaved: summary.screenRecordingTotalSize)
             loadFlatCategoryFromCache(.lowQuality, ids: summary.lowQualityIds)
 
             if !summary.similarGroups.isEmpty {
@@ -204,6 +277,20 @@ final class PhotoOrganizeManager {
 
             loadFlatCategoryFromCache(.blurry, ids: summary.blurryIds)
             loadFlatCategoryFromCache(.poorFace, ids: summary.poorFaceIds)
+            loadFlatCategoryFromCache(.qrCodes, ids: summary.qrCodeIds)
+            loadFlatCategoryFromCache(.documents, ids: summary.documentIds)
+
+            categoryTotalSizes.removeAll()
+            if let cachedSizes = summary.categorySizes {
+                for (rawValue, size) in cachedSizes {
+                    if let category = OrganizeCategory(rawValue: rawValue), size >= 0 {
+                        categoryTotalSizes[category] = size
+                    }
+                }
+            }
+            if summary.largeFileTotalSize > 0 { categoryTotalSizes[.largeFiles] = summary.largeFileTotalSize }
+            if summary.largeVideoTotalSize > 0 { categoryTotalSizes[.largeVideos] = summary.largeVideoTotalSize }
+            if summary.screenRecordingTotalSize > 0 { categoryTotalSizes[.screenRecordings] = summary.screenRecordingTotalSize }
 
             totalPhotoCount = summary.totalPhotoCount
             hasCompletedFullScan = summary.hasCompletedFullScan ?? false
@@ -217,13 +304,17 @@ final class PhotoOrganizeManager {
 
     private func saveCacheSummary(totalPhotoCount: Int, isFullScan: Bool = false) {
         let screenshotIds = identifiers(for: .screenshots)
-        let livePhotoIds = identifiers(for: .livePhotos)
-        let videoIds = identifiers(for: .videos)
         let largeFileIds = identifiers(for: .largeFiles)
         let largeFileTotalSize = scanResults[.largeFiles]?.first?.potentialSpaceSaved ?? 0
+        let largeVideoIds = identifiers(for: .largeVideos)
+        let largeVideoTotalSize = scanResults[.largeVideos]?.first?.potentialSpaceSaved ?? 0
+        let screenRecordingIds = identifiers(for: .screenRecordings)
+        let screenRecordingTotalSize = scanResults[.screenRecordings]?.first?.potentialSpaceSaved ?? 0
         let lowQualityIds = identifiers(for: .lowQuality)
         let blurryIds = identifiers(for: .blurry)
         let poorFaceIds = identifiers(for: .poorFace)
+        let qrCodeIds = identifiers(for: .qrCodes)
+        let documentIds = identifiers(for: .documents)
         let similarGroups = scanResults[.similar]?.map {
             OrganizeCacheGroupItem(localIdentifiers: $0.localIdentifiers, sampleDate: $0.sampleDate)
         } ?? []
@@ -231,21 +322,30 @@ final class PhotoOrganizeManager {
             OrganizeCacheGroupItem(localIdentifiers: $0.localIdentifiers, sampleDate: $0.sampleDate)
         } ?? []
 
+        let encodedCategorySizes = Dictionary(
+            uniqueKeysWithValues: categoryTotalSizes.map { ($0.key.rawValue, $0.value) }
+        )
+
         let summary = OrganizeCacheSummary(
             version: OrganizeCacheSummary.currentVersion,
             timestamp: Date(),
             totalPhotoCount: totalPhotoCount,
             screenshotIds: screenshotIds,
-            livePhotoIds: livePhotoIds,
-            videoIds: videoIds,
             largeFileIds: largeFileIds,
             largeFileTotalSize: largeFileTotalSize,
+            largeVideoIds: largeVideoIds,
+            largeVideoTotalSize: largeVideoTotalSize,
+            screenRecordingIds: screenRecordingIds,
+            screenRecordingTotalSize: screenRecordingTotalSize,
             lowQualityIds: lowQualityIds,
             similarGroups: similarGroups,
             duplicateGroups: duplicateGroups,
             blurryIds: blurryIds,
             poorFaceIds: poorFaceIds,
-            hasCompletedFullScan: isFullScan
+            qrCodeIds: qrCodeIds,
+            documentIds: documentIds,
+            hasCompletedFullScan: isFullScan,
+            categorySizes: encodedCategorySizes
         )
 
         do {
@@ -262,70 +362,102 @@ final class PhotoOrganizeManager {
         cancelAnalysis()
 
         analysisTask = Task {
+            let isRescan = hasCompletedFullScan
             isAnalyzing = true
             analysisProgress = 0
             currentStep = ""
             completedCategories.removeAll()
-            scanResults.removeAll()
-            categoryStats.removeAll()
-            categoryPageStates.removeAll()
+
+            if isRescan {
+                activeStaging = StagedScanBuffer()
+            } else {
+                activeStaging = nil
+                scanResults.removeAll()
+                categoryStats.removeAll()
+                categoryTotalSizes.removeAll()
+                categoryPageStates.removeAll()
+            }
 
             let fetchResult = fetchSystemPHAssets()
             totalPhotoCount = fetchResult.count
 
             guard totalPhotoCount > 0 else {
+                if isRescan {
+                    activeStaging = nil
+                    scanResults.removeAll()
+                    categoryStats.removeAll()
+                    categoryTotalSizes.removeAll()
+                    categoryPageStates.removeAll()
+                }
                 isAnalyzing = false
                 return
             }
 
-            let totalSteps: Double = 6
+            let totalSteps: Double = 7
+            videoSortOrders.removeAll()
 
             currentStep = String(localized: "Scanning for metadata...")
             await scanMetadataCategories(from: fetchResult)
-            completedCategories.formUnion([.screenshots, .livePhotos, .videos])
+            completedCategories.insert(.screenshots)
             analysisProgress = 1.0 / totalSteps
 
             guard !Task.isCancelled else { return }
 
             currentStep = String(localized: "Scanning for large files...")
-            await scanLargeFiles(from: fetchResult)
+            await scanLargeFiles(from: fetchResult, startProgress: 1.0 / totalSteps, endProgress: 2.0 / totalSteps)
             completedCategories.insert(.largeFiles)
             analysisProgress = 2.0 / totalSteps
 
             guard !Task.isCancelled else { return }
 
-            currentStep = String(localized: "Scanning for low quality...")
-            await scanLowQuality(from: fetchResult)
-            completedCategories.insert(.lowQuality)
+            currentStep = String(localized: "Scanning for large videos...")
+            await scanVideos(from: fetchResult, startProgress: 2.0 / totalSteps, endProgress: 3.0 / totalSteps)
+            completedCategories.formUnion([.largeVideos, .screenRecordings])
             analysisProgress = 3.0 / totalSteps
+
+            guard !Task.isCancelled else { return }
+
+            currentStep = String(localized: "Scanning for low quality...")
+            await scanLowQuality(from: fetchResult, startProgress: 3.0 / totalSteps, endProgress: 4.0 / totalSteps)
+            completedCategories.insert(.lowQuality)
+            analysisProgress = 4.0 / totalSteps
 
             guard !Task.isCancelled else { return }
 
             currentStep = String(localized: "Scanning for similar photos...")
             await similarityManager.computeIfNeeded(assets: fetchResult)
-            analysisProgress = 4.0 / totalSteps
+            analysisProgress = 5.0 / totalSteps
 
             let (similar, duplicates) = await similarityManager.similarAndDuplicateGroups()
-            scanResults[.similar] = similar
-            categoryStats[.similar] = similar.reduce(0) { $0 + $1.localIdentifiers.count }
-            scanResults[.duplicates] = duplicates
-            categoryStats[.duplicates] = duplicates.reduce(0) { $0 + $1.localIdentifiers.count }
+            commitGroups(.similar, groups: similar)
+            commitGroups(.duplicates, groups: duplicates)
+            await updateCategoryTotalSizes(for: [.similar, .duplicates])
             completedCategories.formUnion([.similar, .duplicates])
 
             guard !Task.isCancelled else { return }
 
             currentStep = String(localized: "Analyzing photo quality...")
-            await qualityAnalyzer.computeIfNeeded(assets: fetchResult)
-            if let bl = qualityAnalyzer.blurryGroup() {
-                scanResults[.blurry] = [bl]
-                categoryStats[.blurry] = bl.localIdentifiers.count
+            let qualityStartProgress = 5.0 / totalSteps
+            await qualityAnalyzer.computeIfNeeded(assets: fetchResult) { processed, total in
+                let fraction = Double(processed) / Double(max(total, 1))
+                let current = qualityStartProgress + (1.0 - qualityStartProgress) * fraction
+                if abs(current - self.analysisProgress) >= 0.01 || processed == total {
+                    self.analysisProgress = current
+                }
             }
-            if let pf = qualityAnalyzer.poorFaceGroup() {
-                scanResults[.poorFace] = [pf]
-                categoryStats[.poorFace] = pf.localIdentifiers.count
+            guard !Task.isCancelled else { return }
+
+            applyQualityGroups()
+            await updateCategoryTotalSizes(for: [.blurry, .poorFace, .qrCodes, .documents])
+            completedCategories.formUnion([.blurry, .poorFace, .qrCodes, .documents])
+
+            if let staged = activeStaging {
+                scanResults = staged.results
+                categoryStats = staged.stats
+                categoryTotalSizes = staged.totalSizes
+                activeStaging = nil
+                categoryPageStates.removeAll()
             }
-            completedCategories.formUnion([.blurry, .poorFace])
-            analysisProgress = 5.0 / totalSteps
 
             analysisProgress = 1.0
             currentStep = ""
@@ -338,6 +470,7 @@ final class PhotoOrganizeManager {
     func cancelAnalysis() {
         analysisTask?.cancel()
         analysisTask = nil
+        activeStaging = nil
         isAnalyzing = false
         analysisProgress = 0
         currentStep = ""
@@ -347,39 +480,77 @@ final class PhotoOrganizeManager {
     // MARK: - Scan: Metadata Categories (single pass)
 
     private func scanMetadataCategories(from fetchResult: PHFetchResult<PHAsset>) async {
-        let (screenshotIds, livePhotoIds, videoIds) = await Task.detached(priority: .userInitiated) {
-            var sIds: [String] = []
-            var lIds: [String] = []
-            var vIds: [String] = []
-
+        let screenshots: [PHAsset] = await Task.detached(priority: .userInitiated) {
+            var assets: [PHAsset] = []
             fetchResult.enumerateObjects { asset, _, _ in
                 if asset.mediaSubtypes.contains(.photoScreenshot) {
-                    sIds.append(asset.localIdentifier)
-                } else if asset.mediaType == .image && asset.mediaSubtypes.contains(.photoLive) {
-                    lIds.append(asset.localIdentifier)
-                } else if asset.mediaType == .video {
-                    vIds.append(asset.localIdentifier)
+                    assets.append(asset)
                 }
             }
-            return (sIds, lIds, vIds)
+            return assets
         }.value
 
-        storeFlatCategory(.screenshots, identifiers: screenshotIds)
-        storeFlatCategory(.livePhotos, identifiers: livePhotoIds)
-        storeFlatCategory(.videos, identifiers: videoIds)
+        let sizes = await similarityManager.getOrFetchFileSizes(for: screenshots)
+        let totalSize = screenshots.reduce(Int64(0)) { $0 + (sizes[$1.localIdentifier] ?? 0) }
+        storeFlatCategory(.screenshots, identifiers: screenshots.map(\.localIdentifier), potentialSpaceSaved: totalSize)
     }
 
     // MARK: - Shared Helpers
 
+    /// 从 PhotoQualityAnalyzer 读取四个质量/实用图分组并写入统计与结果字典
+    private func applyQualityGroups() {
+        let groups: [(OrganizeCategory, OrganizeScanGroup?)] = [
+            (.blurry, qualityAnalyzer.blurryGroup()),
+            (.poorFace, qualityAnalyzer.poorFaceGroup()),
+            (.qrCodes, qualityAnalyzer.qrCodeGroup()),
+            (.documents, qualityAnalyzer.documentGroup())
+        ]
+        for (category, group) in groups {
+            commitGroups(category, groups: group.map { [$0] } ?? [])
+        }
+    }
+
+    private func commitGroups(_ category: OrganizeCategory, groups: [OrganizeScanGroup]) {
+        let count = groups.reduce(0) { $0 + $1.localIdentifiers.count }
+        if activeStaging != nil {
+            if groups.isEmpty {
+                activeStaging?.results.removeValue(forKey: category)
+                activeStaging?.totalSizes[category] = 0
+            } else {
+                activeStaging?.results[category] = groups
+            }
+            activeStaging?.stats[category] = count
+        } else {
+            if groups.isEmpty {
+                scanResults.removeValue(forKey: category)
+                categoryTotalSizes[category] = 0
+            } else {
+                scanResults[category] = groups
+            }
+            categoryStats[category] = count
+        }
+    }
+
     private func storeFlatCategory(_ category: OrganizeCategory, identifiers: [String], potentialSpaceSaved: Int64 = 0) {
-        categoryStats[category] = identifiers.count
-        if !identifiers.isEmpty {
-            scanResults[category] = [OrganizeScanGroup(
+        let groups: [OrganizeScanGroup] = identifiers.isEmpty ? [] : [
+            OrganizeScanGroup(
                 category: category,
                 title: category.localizedText,
                 localIdentifiers: identifiers,
                 potentialSpaceSaved: potentialSpaceSaved
-            )]
+            )
+        ]
+        commitGroups(category, groups: groups)
+
+        if potentialSpaceSaved > 0 || identifiers.isEmpty {
+            if activeStaging != nil {
+                activeStaging?.totalSizes[category] = potentialSpaceSaved
+            } else {
+                categoryTotalSizes[category] = potentialSpaceSaved
+            }
+            if potentialSpaceSaved > 0 {
+                SizeCache.save(category.rawValue, size: potentialSpaceSaved)
+            }
         }
     }
 
@@ -392,19 +563,104 @@ final class PhotoOrganizeManager {
             potentialSpaceSaved: potentialSpaceSaved
         )]
         categoryStats[category] = ids.count
+        if potentialSpaceSaved > 0 {
+            categoryTotalSizes[category] = potentialSpaceSaved
+        }
+    }
+
+    /// 批量计算并记录指定分类的总体积（复用 PhotoFingerprint/PHAssetSizeHelper 缓存）
+    private func updateCategoryTotalSizes(for categories: [OrganizeCategory]) async {
+        var remaining: [OrganizeCategory] = []
+
+        func currentIdentifiers(for category: OrganizeCategory) -> [String] {
+            if let staged = activeStaging {
+                return staged.results[category]?.flatMap { $0.localIdentifiers } ?? []
+            }
+            return identifiers(for: category)
+        }
+
+        func setTotalSize(_ total: Int64, for category: OrganizeCategory) {
+            if activeStaging != nil {
+                activeStaging?.totalSizes[category] = total
+            } else {
+                categoryTotalSizes[category] = total
+            }
+            if total > 0 {
+                SizeCache.save(category.rawValue, size: total)
+            }
+        }
+
+        for category in categories {
+            let precomputed = (activeStaging?.results[category] ?? scanResults[category])?.first?.potentialSpaceSaved ?? 0
+            if precomputed > 0 {
+                setTotalSize(precomputed, for: category)
+                continue
+            }
+
+            let ids = currentIdentifiers(for: category)
+            if ids.isEmpty {
+                setTotalSize(0, for: category)
+            } else {
+                remaining.append(category)
+            }
+        }
+
+        guard !remaining.isEmpty else { return }
+
+        var allUniqueIDs = Set<String>()
+        for category in remaining {
+            allUniqueIDs.formUnion(currentIdentifiers(for: category))
+        }
+
+        let assets: [PHAsset] = await Task.detached(priority: .userInitiated) {
+            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: Array(allUniqueIDs), options: nil)
+            var list: [PHAsset] = []
+            list.reserveCapacity(fetchResult.count)
+            fetchResult.enumerateObjects { asset, _, _ in
+                list.append(asset)
+            }
+            return list
+        }.value
+
+        let sizes = await similarityManager.getOrFetchFileSizes(for: assets)
+
+        for category in remaining {
+            let uniqueIDs = Set(currentIdentifiers(for: category))
+            let total = uniqueIDs.reduce(Int64(0)) { $0 + (sizes[$1] ?? 0) }
+            setTotalSize(total, for: category)
+        }
     }
 
     private func identifiers(for category: OrganizeCategory) -> [String] {
         scanResults[category]?.flatMap { $0.localIdentifiers } ?? []
     }
 
-    // MARK: - Scan: Large Files (Option A: >= 10MB, or >= 24MP & >= 6MB)
+    // MARK: - Scan: Large Photos (Option A: >= 10MB, or >= 24MP & >= 6MB)
 
     static let minLargeFileSize: Int64 = 10 * 1024 * 1024       // 10MB 绝对门槛
     static let highResThreshold: Int = 6000 * 4000              // 2400 万像素 (如 iPhone 24MP/48MP/全景)
     static let highResMinSize: Int64 = 6 * 1024 * 1024          // 6MB (高像素下的体积门槛)
 
-    private func scanLargeFiles(from fetchResult: PHFetchResult<PHAsset>) async {
+    // MARK: - Scan: Large Videos (>= 50MB or >= 60s) & Screen Recordings
+
+    nonisolated static let minLargeVideoSize: Int64 = 50 * 1024 * 1024      // 50MB 体积门槛
+    nonisolated static let minLargeVideoDuration: Double = 60.0             // 60 秒时长门槛
+
+    private func fetchSizesWithProgress(
+        for assets: [PHAsset],
+        startProgress: Double,
+        endProgress: Double
+    ) async -> [String: Int64] {
+        let progressStep = (endProgress - startProgress) / 50
+        return await similarityManager.getOrFetchFileSizes(for: assets) { processed, total in
+            let current = startProgress + (endProgress - startProgress) * Double(processed) / Double(max(total, 1))
+            if abs(current - self.analysisProgress) >= progressStep || processed == total {
+                self.analysisProgress = current
+            }
+        }
+    }
+
+    private func scanLargeFiles(from fetchResult: PHFetchResult<PHAsset>, startProgress: Double, endProgress: Double) async {
         // 收集所有静态图片资产（枚举移出主线程，与 scanMetadataCategories 一致）
         let candidates: [(identifier: String, asset: PHAsset, resolution: Int)] = await Task.detached(priority: .userInitiated) {
             var list: [(identifier: String, asset: PHAsset, resolution: Int)] = []
@@ -415,18 +671,11 @@ final class PhotoOrganizeManager {
             return list
         }.value
 
-        let startProgress: Double = 1.0 / 6.0
-        let endProgress: Double = 2.0 / 6.0
-        // 阶段内最多约 50 次进度刷新，保证大库扫描时进度条持续可见移动
-        let progressStep = (endProgress - startProgress) / 50
-
-        // 批量获取大小（缓存一次预取 + 缺失补测 + 单次写回），替代逐张 N+1 Core Data 往返
-        let sizes = await similarityManager.getOrFetchFileSizes(for: candidates.map(\.asset)) { processed, total in
-            let current = startProgress + (endProgress - startProgress) * Double(processed) / Double(max(total, 1))
-            if abs(current - self.analysisProgress) >= progressStep || processed == total {
-                self.analysisProgress = current
-            }
-        }
+        let sizes = await fetchSizesWithProgress(
+            for: candidates.map(\.asset),
+            startProgress: startProgress,
+            endProgress: endProgress
+        )
 
         var sized: [(identifier: String, size: Int64)] = []
         for candidate in candidates {
@@ -442,9 +691,139 @@ final class PhotoOrganizeManager {
         storeFlatCategory(.largeFiles, identifiers: sorted.map(\.identifier), potentialSpaceSaved: totalSize)
     }
 
+    private func scanVideos(from fetchResult: PHFetchResult<PHAsset>, startProgress: Double, endProgress: Double) async {
+        let videoAssets: [PHAsset] = await Task.detached(priority: .userInitiated) {
+            var list: [PHAsset] = []
+            fetchResult.enumerateObjects { asset, _, _ in
+                guard asset.mediaType == .video else { return }
+                list.append(asset)
+            }
+            return list
+        }.value
+
+        let sizes = await fetchSizesWithProgress(
+            for: videoAssets,
+            startProgress: startProgress,
+            endProgress: endProgress
+        )
+
+        let (largeVideoIds, largeVideoTotalSize, screenRecordingIds, screenRecordingTotalSize) =
+            await Task.detached(priority: .userInitiated) {
+                var largeVideos: [(id: String, size: Int64, duration: Double)] = []
+                var screenRecordings: [(id: String, size: Int64, duration: Double)] = []
+
+                for asset in videoAssets {
+                    let id = asset.localIdentifier
+                    let size = sizes[id] ?? 0
+                    let duration = asset.duration
+
+                    if size >= Self.minLargeVideoSize || duration >= Self.minLargeVideoDuration {
+                        largeVideos.append((id, size, duration))
+                    }
+
+                    if Self.isScreenRecording(asset) {
+                        screenRecordings.append((id, size, duration))
+                    }
+                }
+
+                let sortedLarge = largeVideos.sorted {
+                    if $0.size != $1.size { return $0.size > $1.size }
+                    return $0.duration > $1.duration
+                }
+                let largeTotal = sortedLarge.reduce(Int64(0)) { $0 + $1.size }
+
+                let sortedRecordings = screenRecordings.sorted {
+                    if $0.size != $1.size { return $0.size > $1.size }
+                    return $0.duration > $1.duration
+                }
+                let recordingTotal = sortedRecordings.reduce(Int64(0)) { $0 + $1.size }
+
+                return (sortedLarge.map(\.id), largeTotal, sortedRecordings.map(\.id), recordingTotal)
+            }.value
+
+        storeFlatCategory(.largeVideos, identifiers: largeVideoIds, potentialSpaceSaved: largeVideoTotalSize)
+        storeFlatCategory(.screenRecordings, identifiers: screenRecordingIds, potentialSpaceSaved: screenRecordingTotalSize)
+    }
+
+    nonisolated private static func isScreenRecording(_ asset: PHAsset) -> Bool {
+        let resources = PHAssetResource.assetResources(for: asset)
+        return resources.contains { resource in
+            let name = resource.originalFilename.lowercased()
+            return name.hasPrefix("rpreplay")
+                || name.hasPrefix("screenrecording")
+                || name.hasPrefix("screen_recording")
+        }
+    }
+
+    /// 切换视频分类（「超大视频」「屏幕录制」）排序维度（按文件大小 / 按视频时长 / 按拍摄日期）并重建分页首屏
+    func resortVideos(for category: OrganizeCategory, by sortOrder: VideoSortOrder) async {
+        videoSortOrders[category] = sortOrder
+        let currentIds = categoryPageStates[category]?.allIdentifiers ?? identifiers(for: category)
+        guard !currentIds.isEmpty else { return }
+
+        var loadingState = categoryPageStates[category] ?? OrganizeCategoryPageState()
+        loadingState.allIdentifiers = currentIds
+        loadingState.loadedPhotos = []
+        loadingState.currentPage = 0
+        loadingState.hasMore = true
+        loadingState.isLoading = true
+        categoryPageStates[category] = loadingState
+
+        let assets: [PHAsset] = await Task.detached(priority: .userInitiated) {
+            let result = PHAsset.fetchAssets(withLocalIdentifiers: currentIds, options: nil)
+            var list: [PHAsset] = []
+            list.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in
+                list.append(asset)
+            }
+            return list
+        }.value
+
+        let sizes: [String: Int64]
+        if sortOrder == .size {
+            sizes = await similarityManager.getOrFetchFileSizes(for: assets)
+        } else {
+            sizes = [:]
+        }
+
+        let sortedIds = await Task.detached(priority: .userInitiated) {
+            assets.sorted { lhs, rhs in
+                switch sortOrder {
+                case .size:
+                    let ls = sizes[lhs.localIdentifier] ?? PHAssetSizeHelper.getCachedSize(for: lhs) ?? 0
+                    let rs = sizes[rhs.localIdentifier] ?? PHAssetSizeHelper.getCachedSize(for: rhs) ?? 0
+                    if ls != rs { return ls > rs }
+                    return lhs.duration > rhs.duration
+                case .duration:
+                    if lhs.duration != rhs.duration { return lhs.duration > rhs.duration }
+                    let ls = PHAssetSizeHelper.getCachedSize(for: lhs) ?? 0
+                    let rs = PHAssetSizeHelper.getCachedSize(for: rhs) ?? 0
+                    return ls > rs
+                case .date:
+                    let ld = lhs.creationDate ?? lhs.modificationDate ?? .distantPast
+                    let rd = rhs.creationDate ?? rhs.modificationDate ?? .distantPast
+                    if ld != rd { return ld > rd }
+                    let ls = PHAssetSizeHelper.getCachedSize(for: lhs) ?? 0
+                    let rs = PHAssetSizeHelper.getCachedSize(for: rhs) ?? 0
+                    return ls > rs
+                }
+            }.map(\.localIdentifier)
+        }.value
+
+        var state = OrganizeCategoryPageState()
+        state.allIdentifiers = sortedIds
+        state.hasMore = !sortedIds.isEmpty
+        state.isLoading = false
+        categoryPageStates[category] = state
+
+        if state.hasMore {
+            await loadMorePhotos(for: category)
+        }
+    }
+
     // MARK: - Scan: Low Quality (two-pass: metadata filter → size check)
 
-    private func scanLowQuality(from fetchResult: PHFetchResult<PHAsset>) async {
+    private func scanLowQuality(from fetchResult: PHFetchResult<PHAsset>, startProgress: Double, endProgress: Double) async {
         let minResolution = 1920 * 1080
         let maxFileSize: Int64 = 50 * 1024
 
@@ -462,27 +841,24 @@ final class PhotoOrganizeManager {
         }.value
 
         // Pass 2: 批量获取大小后过滤（替代逐张 N+1）
-        let startProgress: Double = 2.0 / 6.0
-        let endProgress: Double = 3.0 / 6.0
-        let progressStep = (endProgress - startProgress) / 50
-
-        let sizes = await similarityManager.getOrFetchFileSizes(for: candidates.map(\.asset)) { processed, total in
-            let current = startProgress + (endProgress - startProgress) * Double(processed) / Double(max(total, 1))
-            if abs(current - self.analysisProgress) >= progressStep || processed == total {
-                self.analysisProgress = current
-            }
-        }
+        let sizes = await fetchSizesWithProgress(
+            for: candidates.map(\.asset),
+            startProgress: startProgress,
+            endProgress: endProgress
+        )
 
         var lowQuality: [(identifier: String, resolution: Int)] = []
+        var lowQualityTotalSize: Int64 = 0
         for candidate in candidates {
             guard let size = sizes[candidate.identifier] else { continue }
             if size <= maxFileSize {
                 lowQuality.append((candidate.identifier, candidate.resolution))
+                lowQualityTotalSize += size
             }
         }
 
         let sorted = lowQuality.sorted { $0.resolution < $1.resolution }
-        storeFlatCategory(.lowQuality, identifiers: sorted.map(\.identifier))
+        storeFlatCategory(.lowQuality, identifiers: sorted.map(\.identifier), potentialSpaceSaved: lowQualityTotalSize)
     }
 
     // MARK: - Paginated Category Loading
@@ -509,6 +885,12 @@ final class PhotoOrganizeManager {
             categoryPageStates[category] = state
             if state.hasMore {
                 await loadMoreGroups(for: category)
+            }
+        } else if category == .largeVideos || category == .screenRecordings {
+            state.hasMore = !state.allIdentifiers.isEmpty
+            categoryPageStates[category] = state
+            if state.hasMore {
+                await resortVideos(for: category, by: videoSortOrder(for: category))
             }
         } else {
             state.hasMore = !state.allIdentifiers.isEmpty
@@ -687,11 +1069,16 @@ final class PhotoOrganizeManager {
             }
         }
 
-        state.loadedPhotos.append(contentsOf: newPhotos)
-        state.currentPage += 1
-        state.hasMore = endIndex < state.allIdentifiers.count
-        state.isLoading = false
-        categoryPageStates[category] = state
+        if category == .largeFiles || category == .largeVideos || category == .screenRecordings {
+            _ = await similarityManager.getOrFetchFileSizes(for: newPhotos.map(\.asset))
+        }
+
+        var latestState = categoryPageStates[category] ?? state
+        latestState.loadedPhotos.append(contentsOf: newPhotos)
+        latestState.currentPage += 1
+        latestState.hasMore = endIndex < latestState.allIdentifiers.count
+        latestState.isLoading = false
+        categoryPageStates[category] = latestState
     }
 
     func paginatedPhotos(for category: OrganizeCategory) -> [PhotoAsset] {
@@ -708,7 +1095,8 @@ final class PhotoOrganizeManager {
 
     func isCategoryAnalyzing(_ category: OrganizeCategory) -> Bool {
         if isAnalyzing {
-            return !completedCategories.contains(category)
+            // 已有完整扫描结果时重新扫描，先保留旧数据展示，不显示“正在分析”占位
+            return !hasCompletedFullScan && !completedCategories.contains(category)
         }
         if isQuickAnalyzing && (categoryStats[category] == nil || categoryStats[category] == 0) {
             return true
